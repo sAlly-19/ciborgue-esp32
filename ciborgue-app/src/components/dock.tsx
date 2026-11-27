@@ -1,11 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
 import type { Tabs } from 'expo-router';
 import { useEffect, useState, type ComponentProps } from 'react';
-import { AccessibilityInfo, Animated, Keyboard, Pressable, StyleSheet, View } from 'react-native';
+import { AccessibilityInfo, Animated, Keyboard, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTelemetry } from '../stores/robot';
 import { usePalette } from './theme';
-import { Txt, type IconName } from './ui';
+import type { IconName } from './ui';
 
 export const dockTabs: { name: string; title: string; icon: IconName }[] = [
   { name: 'index', title: 'Início', icon: 'home-outline' },
@@ -31,21 +31,54 @@ export function Dock({ state, navigation }: TabBarProps) {
     const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboard(false));
     return () => { mounted = false; motion.remove(); show.remove(); hide.remove(); };
   }, []);
-  if (keyboard) return null;
   const current = state.routes[state.index]?.name;
-  return <View style={[styles.base, { backgroundColor: c.bg, paddingBottom: Math.max(insets.bottom, 8),
-    paddingLeft: Math.max(insets.left, 12), paddingRight: Math.max(insets.right, 12) }]}>
+  const selectedName = parentTab[current] ?? current;
+  const selectedIndex = dockTabs.findIndex(tab => tab.name === selectedName);
+  const [width, setWidth] = useState(0);
+  const [slotWeights] = useState(() => dockTabs.map(() => new Animated.Value(1)));
+  const [pillLeft] = useState(() => new Animated.Value(0));
+  const [pillWidth] = useState(() => new Animated.Value(0));
+  const compact = Math.max(44, Math.floor(width * 0.202));
+  const expanded = Math.max(44, width - compact * 3);
+  useEffect(() => {
+    const widths = slotWeights.map((_, index) => index === selectedIndex ? expanded : compact);
+    const targets = [
+      ...slotWeights.map((value, index) => [value, widths[index]] as const),
+      [pillLeft, compact * Math.max(0, selectedIndex)] as const,
+      [pillWidth, expanded] as const,
+    ];
+    if (reduced || !width || keyboard) {
+      targets.forEach(([value, target]) => value.setValue(target));
+      return;
+    }
+    const animation = Animated.parallel(targets.map(([value, target]) =>
+      Animated.timing(value, { toValue: target, duration: 240, useNativeDriver: false })));
+    animation.start();
+    return () => animation.stop();
+  }, [compact, expanded, keyboard, pillLeft, pillWidth, reduced, selectedIndex, slotWeights, width]);
+  if (keyboard) return null;
+  const pill = c.accent;
+  const selectedInk = c.ink;
+  return <View style={[styles.base, { backgroundColor: c.bg, paddingBottom: insets.bottom + 8,
+    paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }]}>
     <View accessibilityRole="tablist" style={[styles.dock, {
       backgroundColor: c.dockBg, borderColor: c.dockBorder,
       shadowColor: c.dockShadow,
     }]}>
-      {dockTabs.map(tab => {
+      <View style={styles.track} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
+      {width > 0 && selectedIndex >= 0 && <Animated.View pointerEvents="none" style={[styles.pill, {
+        left: pillLeft, width: pillWidth, backgroundColor: pill,
+        borderColor: c.dark ? '#a9f6ff' : '#1793a0',
+        boxShadow: c.dark ? '0px 0px 12px #61deed66' : '0px 2px 7px #00788633',
+      }]} />}
+      {dockTabs.map((tab, index) => {
         const route = state.routes.find(item => item.name === tab.name);
         if (!route) return null;
         const focused = current === tab.name;
-        const selected = focused || (current && parentTab[current] === tab.name);
+        const selected = index === selectedIndex;
         const hasBadge = tab.name === 'tempo' && hasActiveTimer;
-        return <DockItem key={route.key} title={tab.title} icon={tab.icon} reduced={reduced} selected={!!selected}
+        return <DockItem key={route.key} title={tab.title} icon={tab.icon} selected={selected} horizontal={expanded >= 88}
+          width={width > 0 ? slotWeights[index] : undefined} foreground={selected && width > 0 ? selectedInk : c.muted}
           badge={hasBadge} badgeLabel="Atividade ativa"
           onLongPress={() => navigation.emit({ type: 'tabLongPress', target: route.key })}
           onPress={() => {
@@ -53,39 +86,42 @@ export function Dock({ state, navigation }: TabBarProps) {
             if (!focused && !event.defaultPrevented) navigation.navigate(route.name);
           }} />;
       })}
+      </View>
     </View>
   </View>;
 }
-function DockItem({ icon, title, reduced, selected, badge, badgeLabel, onPress, onLongPress }: {
-  icon: IconName; title: string; selected: boolean; reduced: boolean; badge?: boolean; badgeLabel?: string;
-  onPress: () => void; onLongPress: () => void;
+function DockItem({ icon, title, selected, horizontal, width, foreground, badge, badgeLabel, onPress, onLongPress }: {
+  icon: IconName; title: string; selected: boolean; horizontal: boolean; width?: Animated.Value;
+  foreground: string; badge?: boolean; badgeLabel?: string; onPress: () => void; onLongPress: () => void;
 }) {
   const c = usePalette();
-  const [scale] = useState(() => new Animated.Value(1));
-  useEffect(() => { if (reduced) { scale.stopAnimation(); scale.setValue(1); } }, [reduced, scale]);
-  const animate = (toValue: number) => {
-    if (!reduced) Animated.timing(scale, { toValue, duration: 125, useNativeDriver: true }).start();
-  };
+  const alongside = selected && horizontal;
   const accessibilityLabel = badge ? `${title} (${badgeLabel ?? 'Atividade ativa'})` : title;
-  return <Pressable accessibilityRole="tab" accessibilityLabel={accessibilityLabel} accessibilityState={{ selected }}
-    onPress={onPress} onPressIn={() => animate(0.88)} onPressOut={() => animate(1)} onLongPress={onLongPress} style={styles.item}>
-    <Animated.View style={[styles.icon, {
-      transform: [{ scale }], backgroundColor: selected ? c.tint : c.dockIconBg,
-    }]}>
-      <Ionicons name={icon} size={22} color={selected ? c.accent : c.text} />
-      {badge && <View accessibilityLabel={badgeLabel ?? 'Atividade ativa'} style={[styles.badge, { backgroundColor: c.accent, borderColor: c.surface }]} />}
-    </Animated.View>
-    <Txt style={[styles.label, { color: selected ? c.text : c.muted }]}>{title}</Txt>
-    <View style={[styles.dot, { backgroundColor: selected ? c.accent : 'transparent' }]} />
-  </Pressable>;
+  return <Animated.View style={[styles.slot, width ? { width } : styles.unmeasured]}>
+    <Pressable accessibilityRole="tab" accessibilityLabel={accessibilityLabel} accessibilityState={{ selected }}
+      onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [
+        styles.item, alongside && styles.horizontal, pressed && { opacity: 0.78 },
+      ]}>
+      <View style={styles.icon}>
+        <Ionicons name={icon} size={22} color={foreground} />
+        {badge && <View accessibilityLabel={badgeLabel} style={[styles.badge, { backgroundColor: c.dark ? '#f5c16a' : '#a95d00', borderColor: c.surface }]} />}
+      </View>
+      <Text numberOfLines={1} maxFontSizeMultiplier={1.3} style={[styles.label, { color: foreground }, alongside && styles.activeLabel]}>{title}</Text>
+    </Pressable>
+  </Animated.View>;
 }
 const styles = StyleSheet.create({
-  base: { alignItems: 'center', paddingTop: 4 },
-  dock: { width: '100%', maxWidth: 374, flexDirection: 'row', borderWidth: 1, borderRadius: 25,
-    paddingHorizontal: 6, paddingVertical: 5, shadowOpacity: 0.16, shadowRadius: 12, shadowOffset: { width: 0, height: 5 }, elevation: 5 },
-  item: { flex: 1, minWidth: 44, minHeight: 57, alignItems: 'center', justifyContent: 'center', gap: 2 },
-  icon: { width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center', position: 'relative' },
-  badge: { position: 'absolute', top: 2, right: 2, width: 9, height: 9, borderRadius: 4.5, borderWidth: 1.5 },
-  label: { fontSize: 11, lineHeight: 15, fontWeight: '700', textAlign: 'center' },
-  dot: { width: 4, height: 4, borderRadius: 2 },
+  base: { alignItems: 'center', paddingTop: 6 },
+  dock: { width: '100%', maxWidth: 360, borderWidth: 1, borderRadius: 32, padding: 5,
+    shadowOpacity: 0.16, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 3 },
+  track: { flexDirection: 'row', minHeight: 52 },
+  pill: { position: 'absolute', top: 0, bottom: 0, borderRadius: 27, borderWidth: 1 },
+  slot: { minWidth: 44 },
+  unmeasured: { flex: 1 },
+  item: { flex: 1, minHeight: 52, paddingHorizontal: 3, alignItems: 'center', justifyContent: 'center', gap: 3 },
+  horizontal: { flexDirection: 'row', gap: 5 },
+  icon: { width: 24, height: 24, alignItems: 'center', justifyContent: 'center' },
+  badge: { position: 'absolute', top: -2, right: -3, width: 9, height: 9, borderRadius: 4.5, borderWidth: 1.5 },
+  label: { flexShrink: 1, fontSize: 11, lineHeight: 15, fontWeight: '600' },
+  activeLabel: { fontSize: 13, lineHeight: 17, fontWeight: '800' },
 });

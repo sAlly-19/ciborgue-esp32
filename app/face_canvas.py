@@ -9,8 +9,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from app.config import SCREEN_LOGICAL_W, SCREEN_LOGICAL_H, SCREEN_PREVIEW_SCALE
+from app.extra_faces import EXTRA_FACES, EXTRA_FACE_COLORS, draw_extra_mouth
 from app.physics import SpringValue, clamp01, ease_out_quad, ease_out_back
-from app.sfx import play_sfx_async
+from app.sfx import EXPRESSION_SOUNDS, play_sfx_async
 from app.widgets_overlay import WidgetsOverlayRenderer
 
 
@@ -117,7 +118,7 @@ EMOTION_POSES = {
     "COOL": _pose(lh_scale=0.82, rh_scale=0.82, gaze_x=5.0, tilt=-6.0),
     "CRAZY": _pose(w_scale=0.90, lh_scale=1.16, rh_scale=0.82, tilt=6.0, shake_amp=1.4),
     "LIAR": _pose(lh_scale=0.82, rh_scale=0.92, gaze_x=-12.0, gaze_y=-3.0, tilt=4.0),
-
+    **{key: _pose(**face[1]) for key, face in EXTRA_FACES.items()},
 }
 
 
@@ -404,6 +405,8 @@ class FaceCanvas296x240(QWidget):
             return "THINK"
         if self.emotion in ("HAPPY", "LOVE"):
             return "HAPPY_OPEN"
+        if self.emotion in EXTRA_FACES:
+            return self.emotion
         if self.emotion in (
             "SURPRISED", "SAD", "ANGRY", "WINK", "SLEEPY",
             "FEAR", "DISGUST", "CONTEMPT", "SHAME", "DESPAIR", "MALICE",
@@ -457,11 +460,17 @@ class FaceCanvas296x240(QWidget):
         self.mouth_trans_t = 1.0
 
     def trigger_emotion_impulse(self, emotion: str):
+        changed = self.emotion != emotion
         self.expression_started = time.monotonic()
         if emotion in ("ANGEL", "CRAZY"):
             self._spawn_particles("star", 5)
         self.emotion = emotion
         self._apply_emotion_pose(emotion, impulse=True)
+        sound = EXPRESSION_SOUNDS.get(emotion)
+        if changed and sound and not self.telemetry.get("sfx_mute") and not self.telemetry.get("sfx_physical"):
+            volume = self.telemetry.get("sfx_vol", 75)
+            if isinstance(volume, (int, float)) and volume > 0:
+                play_sfx_async(sound, min(100, volume) / 100)
         if emotion == "HAPPY":
             if self.state not in ("THINK", "LISTEN"):
                 self.sp_tilt.set(random.choice([-4.5, 4.5]), impulse=1.6)
@@ -714,6 +723,8 @@ class FaceCanvas296x240(QWidget):
         if self.state == "ALERT":
             flash = (int(self.anim_tick * 3) % 2) == 0
             return QColor(255, 125, 0) if flash else QColor(255, 220, 0)
+        if self.emotion in EXTRA_FACE_COLORS:
+            return QColor(EXTRA_FACE_COLORS[self.emotion])
         if self.emotion == "ANGRY":
             return QColor(255, 55, 75)
         if self.emotion == "LOVE":
@@ -1144,6 +1155,9 @@ class FaceCanvas296x240(QWidget):
                 painter.restore()
 
     def _draw_mouth_shape(self, painter: QPainter, mouth_key: str, cx: float, cy: float, color: QColor):
+        if mouth_key in EXTRA_FACES:
+            draw_extra_mouth(painter, mouth_key, cx, cy, color)
+            return
         mouth_inner_bg = QColor(42, 14, 34)
         tongue_color = QColor(255, 105, 145)
         teeth_color = QColor(245, 250, 255)

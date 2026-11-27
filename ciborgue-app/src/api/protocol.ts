@@ -25,6 +25,12 @@ export function displaySettings(value: unknown) {
   return readDisplay(value);
 }
 
+function catalogIds(value: unknown) {
+  return Array.isArray(value)
+    ? [...new Set(value.filter((name): name is string => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(name)))]
+    : null;
+}
+
 export function status(value: unknown) {
   const s = record(value);
   if (s.ok !== true || typeof s.state !== 'string') throw new ApiError('O endereço não retornou um status do Ciborgue.');
@@ -32,7 +38,8 @@ export function status(value: unknown) {
   return {
     revision: num(s.api_revision, 1),
     capabilities: {
-      emotions: Array.isArray(capabilities.emotions) ? capabilities.emotions.filter((name): name is string => typeof name === 'string') : null,
+      emotions: catalogIds(capabilities.emotions),
+      sounds: catalogIds(capabilities.sounds),
       display: bool(capabilities.display), lipSync: bool(capabilities.lip_sync), memoryProposals: bool(capabilities.memory_proposals),
     },
     display: s.display == null ? null : readDisplay(s.display),

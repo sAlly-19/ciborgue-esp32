@@ -42,7 +42,10 @@ private:
         "Comece a resposta textual com uma tag de emocao apropriada: "
         "[NEUTRAL], [HAPPY], [WINK], [SURPRISED], [SAD], [ANGRY], [LOVE], [SLEEPY], "
         "[FEAR], [DISGUST], [CONTEMPT], [SHAME], [DESPAIR], [MALICE], [CURIOUS], "
-        "[BORED], [SILENT], [ANGEL], [COOL], [CRAZY] ou [LIAR]. "
+        "[BORED], [SILENT], [ANGEL], [COOL], [CRAZY], [LIAR]. Outras tags com seus nomes em português: "
+#define CIBORGUE_FACE(id, canonical, label, ascii) "[" #id "] (" label "); "
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
         "Use NEUTRAL se nao houver um motivo claro. Use MALICE apenas se pedida ou se a conversa for claramente brincalhona. "
         "Prefira tags em vez da ferramenta mudar_expressao_rosto, exceto quando o usuario pede uma face especifica. "
         "Ao inferir uma preferencia ou rotina duradoura a partir de fatos ditos pelo usuario, use salvar_memoria_usuario "
@@ -67,9 +70,11 @@ private:
         text.trim();
         if (!text.startsWith("[")) return;
         int closeIdx = text.indexOf(']');
-        if (closeIdx > 1 && closeIdx <= 14) {
+        if (closeIdx > 1) {
             String tag = text.substring(1, closeIdx);
             tag.trim();
+            if (stringToEmotion(tag) == EMO_NEUTRAL &&
+                !tag.equalsIgnoreCase("NEUTRAL") && !tag.equalsIgnoreCase("NEUTRO")) return;
             tools.toolMudarExpressao(tag, personality.reactionGain(false));
             text = text.substring(closeIdx + 1);
             text.trim();

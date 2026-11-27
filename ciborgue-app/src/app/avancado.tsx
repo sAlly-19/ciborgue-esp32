@@ -2,7 +2,7 @@ import { useConfirm } from '../components/feedback-context';
 import { useRouter } from 'expo-router';
 import { useState } from 'react';
 import { ApiError } from '../api/protocol';
-import { Action, Card, Field, Notice, Row, Screen, Txt, useAction, useDisabled } from '../components/ui';
+import { Action, Card, Field, Grid, Notice, Row, Screen, Txt, useAction, useDisabled } from '../components/ui';
 import { fixedCommands } from '../constants/robot';
 import { send, useRobot } from '../stores/robot';
 import { knownCommand, lipSyncCommand } from '../utils/command';
@@ -49,8 +49,8 @@ export default function Advanced() {
       <Field label="Comando" value={text} onChangeText={setText} autoCapitalize="characters" maxLength={160} placeholder="CMD:GET_STATUS" />
       <Action title="Enviar comando" disabled={disabled || !cmd} onPress={submit} active />
       <Txt muted>O servidor retorna o status do robô. Detalhes de diagnóstico como AP_DEBUG aparecem na serial.</Txt>
-      <Row>{[...fixedCommands, 'CMD:TFT_ROT=0', 'CMD:TFT_INV=1', 'CMD:TFT_BRI=255', 'RGB:0,80,255', 'EMOTION:HAPPY', 'STATE:IDLE'].map(value =>
-        <Action key={value} title={value} onPress={() => setText(value)} />)}</Row>
+      <Grid minCell={146} maxColumns={3}>{[...fixedCommands, 'CMD:TFT_ROT=0', 'CMD:TFT_INV=1', 'CMD:TFT_BRI=255', 'RGB:0,80,255', 'EMOTION:HAPPY', 'STATE:IDLE'].map(value =>
+        <Action key={value} title={value} onPress={() => setText(value)} />)}</Grid>
     </Card>
   </Screen>;
 }

@@ -130,10 +130,19 @@ void setRobotState(RobotState newState) {
 }
 
 void setRobotEmotion(FaceEmotion newEmotion) {
+    const bool changed = newEmotion != currentEmotion;
     personalityManager.trackReaction(newEmotion, powerManager.getStage() == PWR_AWAKE);
     currentEmotion = newEmotion;
     displayHal.setEmotion(newEmotion);
     Serial.printf("EVT:EMOTION=%s\n", emotionToString(newEmotion));
+    if (!changed) return;
+    switch (newEmotion) {
+        case EMO_WHISTLING:    sfxSynth.play(SFX_WHISTLE); break;
+        case EMO_BLOWING:      sfxSynth.play(SFX_BLOW); break;
+        case EMO_RELIEVED:     sfxSynth.play(SFX_SIGH); break;
+        case EMO_LAUGHING_HARD: sfxSynth.play(SFX_LAUGH); break;
+        default: break;
+    }
 }
 
 void sendTelemetryPacket() {
@@ -173,6 +182,7 @@ void sendTelemetryPacket() {
     doc["power_stage"]   = powerStageToString(powerManager.getStage());
     doc["sfx_vol"]       = nvsConfig.getSfxVolume();
     doc["sfx_mute"]      = nvsConfig.isSfxMuted();
+    doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
     doc["sfx_idle"]      = nvsConfig.isSfxIdleEnabled();
     doc["fast_path"]     = nvsConfig.isFastPathEnabled();
     doc["tft_brightness"] = nvsConfig.getTftBrightness();

@@ -49,7 +49,12 @@ enum SfxKind {
     SFX_CONTEMPT,
     SFX_SHAME,
     SFX_DESPAIR,
-    SFX_MALICE
+    SFX_MALICE,
+    SFX_WHISTLE,
+    SFX_BLOW,
+    SFX_SIGH,
+    SFX_LAUGH,
+    SFX_COUNT
 };
 
 enum FaceEmotion {
@@ -73,7 +78,11 @@ enum FaceEmotion {
     EMO_ANGEL,
     EMO_COOL,
     EMO_CRAZY,
-    EMO_LIAR
+    EMO_LIAR,
+#define CIBORGUE_FACE(id, canonical, label, ascii) EMO_##id,
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
+    EMO_COUNT
 };
 
 enum LedEffectMode {
@@ -158,6 +167,10 @@ inline const char* sfxKindToString(SfxKind k) {
         case SFX_SHAME:      return "shame";
         case SFX_DESPAIR:    return "despair";
         case SFX_MALICE:     return "malice";
+        case SFX_WHISTLE:    return "whistle";
+        case SFX_BLOW:       return "blow";
+        case SFX_SIGH:       return "sigh";
+        case SFX_LAUGH:      return "laugh";
         default:             return "wake";
     }
 }
@@ -186,6 +199,10 @@ inline SfxKind stringToSfxKind(String s) {
     if (s == "shame" || s == "vergonha") return SFX_SHAME;
     if (s == "despair" || s == "desespero") return SFX_DESPAIR;
     if (s == "malice" || s == "malicia" || s == "malícia") return SFX_MALICE;
+    if (s == "whistle" || s == "assobio") return SFX_WHISTLE;
+    if (s == "blow" || s == "sopro") return SFX_BLOW;
+    if (s == "sigh" || s == "suspiro") return SFX_SIGH;
+    if (s == "laugh" || s == "riso") return SFX_LAUGH;
     return SFX_WAKE;
 }
 
@@ -212,6 +229,9 @@ inline const char* emotionToString(FaceEmotion e) {
         case EMO_COOL: return "COOL";
         case EMO_CRAZY: return "CRAZY";
         case EMO_LIAR: return "LIAR";
+#define CIBORGUE_FACE(id, canonical, label, ascii) case EMO_##id: return #id;
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
         default:            return "NEUTRAL";
     }
 }
@@ -239,6 +259,13 @@ inline FaceEmotion stringToEmotion(String e) {
     if (e == "cool" || e == "chavoso") return EMO_COOL;
     if (e == "crazy" || e == "louco") return EMO_CRAZY;
     if (e == "liar" || e == "mentiroso") return EMO_LIAR;
+    e.replace("É", "é");
+    e.replace("Í", "í");
+    e.replace("Á", "á");
+#define CIBORGUE_FACE(id, canonical, label, ascii) \
+    if (e == canonical || e == label || e == ascii) return EMO_##id;
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
     return EMO_NEUTRAL;
 }
 

@@ -33,12 +33,15 @@ private:
     TaskHandle_t  sfxTaskHandle = nullptr;
     volatile bool busy          = false;
 
-    void renderChirp(float f0, float f1, float durSec, float vibHz, float vibDepth, float gain) {
+    void renderChirp(float f0, float f1, float durSec, float vibHz, float vibDepth, float gain,
+                     float air = 0.0f, float harmonic = 0.25f) {
 #if ENABLE_PHYSICAL_AUDIO
         const int sampleRate = SFX_SAMPLE_RATE;
         const int totalSamples = max(1, (int)(sampleRate * durSec));
         int16_t chunk[256];
         float phase = 0.0f;
+        uint32_t noiseSeed = 1;
+        float noise = 0.0f;
 
         float volNorm = ((float)nvs.getSfxVolume() / 100.0f) * gain;
         float amplitude = constrain(volNorm, 0.0f, 1.5f) * 9000.0f;
@@ -58,7 +61,13 @@ private:
                 }
 
                 float env = powf(sinf(t * (float)M_PI), 0.65f);
-                float wave = sinf(phase) + 0.25f * sinf(phase * 2.0f);
+                float wave = sinf(phase) + harmonic * sinf(phase * 2.0f);
+                if (air > 0.0f) {
+                    noiseSeed = noiseSeed * 1664525u + 1013904223u;
+                    float white = (float)(noiseSeed >> 16) / 32768.0f - 1.0f;
+                    noise += 0.24f * (white - noise);
+                    wave = (1.0f - air) * wave + air * 2.0f * noise;
+                }
                 float sampleF = wave * env * amplitude;
                 if (sampleF > 32000.0f) sampleF = 32000.0f;
                 if (sampleF < -32000.0f) sampleF = -32000.0f;
@@ -298,6 +307,27 @@ private:
                 playSequence(seq, 3, req.gainScale);
                 break;
             }
+            case SFX_WHISTLE:
+                renderChirp(1350, 1820, 0.12f, 6, 10, req.gainScale, 0.04f, 0.02f);
+                renderChirp(1770, 1400, 0.14f, 6, 10, req.gainScale, 0.04f, 0.02f);
+                break;
+            case SFX_BLOW:
+                renderChirp(0, 0, 0.32f, 0, 0, req.gainScale, 1.0f);
+                break;
+            case SFX_SIGH:
+                renderChirp(430, 185, 0.45f, 4, 8, req.gainScale, 0.64f);
+                break;
+            case SFX_LAUGH: {
+                static const SfxNote seq[] = {
+                    {560, 430, 0.075f, 9, 20},
+                    {510, 385, 0.085f, 9, 20},
+                    {440, 290, 0.12f, 9, 20}
+                };
+                playSequence(seq, 3, req.gainScale);
+                break;
+            }
+            case SFX_COUNT:
+                break;
         }
     }
 

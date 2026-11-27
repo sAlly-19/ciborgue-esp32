@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { Children, isValidElement, type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Animated, PanResponder, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
+  ActivityIndicator, Animated, PanResponder, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { errorText, refresh, useConnectionValue } from '../stores/robot';
@@ -19,8 +19,21 @@ export function Txt({ children, muted, style }: { children: ReactNode; muted?: b
 export function Row({ children }: { children: ReactNode }) {
   return <View style={styles.row}>{children}</View>;
 }
-export function Grid({ children }: { children: ReactNode }) {
-  return <View style={styles.grid}>{children}</View>;
+export function Grid({ children, minCell = 280, maxColumns = 2, role }: {
+  children: ReactNode; minCell?: number; maxColumns?: number; role?: ComponentProps<typeof View>['accessibilityRole'];
+}) {
+  const [width, setWidth] = useState(0);
+  const { fontScale } = useWindowDimensions();
+  const gap = 12;
+  const count = Math.min(maxColumns, Math.max(1, Math.floor((width + gap) / (minCell * Math.max(1, fontScale) + gap))));
+  const cellWidth = count === 1 ? '100%' : (width - gap * (count - 1)) / count;
+  return <View accessibilityRole={role} style={styles.grid} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
+    {Children.map(Children.toArray(children), child => {
+      const display = isValidElement<{ style?: ComponentProps<typeof View>['style'] }>(child) && child.props.style
+        ? StyleSheet.flatten(child.props.style)?.display : undefined;
+      return <View style={{ width: cellWidth, display: display === 'none' ? 'none' : undefined }}>{child}</View>;
+    })}
+  </View>;
 }
 export function Card({ title, children, style }: { title: string; children: ReactNode; style?: ComponentProps<typeof View>['style'] }) {
   const c = usePalette();
@@ -28,9 +41,9 @@ export function Card({ title, children, style }: { title: string; children: Reac
     <Txt style={styles.cardTitle}>{title}</Txt>{children}
   </View>;
 }
-export function Action({ title, onPress, active, disabled, icon, variant, pending }: {
+export function Action({ title, onPress, active, disabled, icon, variant, pending, fill = false }: {
   title: string; onPress: () => void; active?: boolean; disabled?: boolean; icon?: IconName;
-  variant?: 'primary' | 'secondary' | 'danger'; pending?: boolean;
+  variant?: 'primary' | 'secondary' | 'danger'; pending?: boolean; fill?: boolean;
 }) {
   const c = usePalette();
   const kind = variant ?? (active ? 'primary' : 'secondary');
@@ -38,31 +51,31 @@ export function Action({ title, onPress, active, disabled, icon, variant, pendin
   const background = kind === 'primary' ? c.accent : kind === 'danger' ? c.dangerTint : c.surface;
   const unavailable = disabled || pending;
   return <Pressable accessibilityRole="button" accessibilityState={{ disabled: unavailable, selected: active, busy: pending }}
-    disabled={unavailable} onPress={onPress} style={({ pressed }) => [styles.button,
+    disabled={unavailable} onPress={onPress} style={({ pressed }) => [styles.button, fill && styles.fillCell,
       { borderColor: kind === 'secondary' ? c.line : background, backgroundColor: background, opacity: unavailable && !pending ? 0.5 : pressed ? 0.72 : 1 }]}>
     {pending ? <ActivityIndicator size="small" color={foreground} /> : icon && <Ionicons name={icon} size={17} color={foreground} />}
     <Text style={{ color: foreground, fontWeight: '700', flexShrink: 1 }}>{title}</Text>
   </Pressable>;
 }
-export function Choices<T extends string>({ items, selected, onSelect, disabled, disabledKeys }: {
+export function Choices<T extends string>({ items, selected, onSelect, disabled, disabledKeys, grid }: {
   items: Record<T, string>; selected?: string; onSelect: (key: T) => void;
-  disabled?: boolean; disabledKeys?: readonly T[];
+  disabled?: boolean; disabledKeys?: readonly T[]; grid?: boolean;
 }) {
   if (selected === undefined) {
     return <Row>{(Object.keys(items) as T[]).map(key => <Action key={key} title={items[key]}
       onPress={() => onSelect(key)} disabled={disabled || disabledKeys?.includes(key)} />)}</Row>;
   }
-  return <View accessibilityRole="radiogroup" style={styles.row}>
-    {(Object.keys(items) as T[]).map(key => <Selection key={key} label={items[key]} kind="radio"
-      checked={key === selected} onPress={() => onSelect(key)} disabled={disabled || disabledKeys?.includes(key)} />)}
-  </View>;
+  const options = (Object.keys(items) as T[]).map(key => <Selection key={key} label={items[key]} kind="radio"
+    checked={key === selected} onPress={() => onSelect(key)} disabled={disabled || disabledKeys?.includes(key)} fill={grid} />);
+  return grid ? <Grid role="radiogroup" minCell={133} maxColumns={3}>{options}</Grid>
+    : <View accessibilityRole="radiogroup" style={styles.row}>{options}</View>;
 }
-export function Selection({ label, checked, onPress, disabled, kind }: {
-  label: string; checked: boolean; onPress: () => void; disabled?: boolean; kind: 'radio' | 'checkbox';
+export function Selection({ label, checked, onPress, disabled, kind, fill = false }: {
+  label: string; checked: boolean; onPress: () => void; disabled?: boolean; kind: 'radio' | 'checkbox'; fill?: boolean;
 }) {
   const c = usePalette();
   return <Pressable accessibilityRole={kind} accessibilityState={{ checked, disabled }} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [styles.button, { borderColor: checked ? c.accent : c.line, backgroundColor: checked ? c.tint : c.surface,
+    style={({ pressed }) => [styles.button, fill && styles.fillCell, { borderColor: checked ? c.accent : c.line, backgroundColor: checked ? c.tint : c.surface,
       opacity: disabled ? 0.5 : pressed ? 0.75 : 1 }]}>
     <Ionicons name={kind === 'radio' ? checked ? 'radio-button-on-outline' : 'radio-button-off-outline'
       : checked ? 'checkbox-outline' : 'square-outline'} size={17} color={checked ? c.accent : c.muted} />
@@ -237,9 +250,10 @@ const styles = StyleSheet.create({
   statusDot: { width: 7, height: 7, borderRadius: 4 },
   cardTitle: { fontSize: 18, lineHeight: 24, fontWeight: '800' },
   content: { width: '100%', maxWidth: 840, alignSelf: 'center', paddingTop: 16, paddingBottom: 28, gap: 14 },
-  card: { padding: 17, borderRadius: 16, gap: 12, flexGrow: 1, flexBasis: 280 },
+  card: { padding: 17, borderRadius: 16, gap: 12 },
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  fillCell: { flexGrow: 1 },
   button: { paddingHorizontal: 13, paddingVertical: 9, minHeight: 44, borderWidth: 1, borderRadius: 12, flexDirection: 'row', gap: 7, alignItems: 'center' },
   field: { minWidth: 76, flexGrow: 1, gap: 5 },
   input: { padding: 11, borderWidth: 1, borderRadius: 11, fontSize: 16, minHeight: 46 },

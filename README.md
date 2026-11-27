@@ -2,14 +2,17 @@
 
 O Ciborgue é um robô de mesa com rosto animado, sensor de carinho e funções de assistente. O firmware roda no **ESP32-S3**, desenha as expressões numa tela **JD9853 de 296 × 240** e usa a **Bancada Virtual** no Windows para exibir o mesmo personagem, conversar por voz e controlar o robô.
 
-![Galeria das 21 expressões do Ciborgue no app de bancada](docs/ciborgue-faces.png)
+![Galeria das 21 expressões originais do Ciborgue no app de bancada](docs/ciborgue-faces.png)
 
 ## O que ele faz
 
-- Mostra 21 expressões com piscadas, olhares em repouso, partículas e boca sincronizada com a voz reproduzida pela bancada.
+- Mostra 50 expressões com piscadas, olhares em repouso, partículas e boca sincronizada com a voz reproduzida pela bancada.
+- Assobiando, Soprando, Aliviado e Rindo muito tocam um efeito ao entrar na expressão, respeitando volume e mudo. A bancada reproduz os efeitos por padrão. A saída pelo alto-falante do robô requer áudio I²S habilitado.
 - Reage a carinho e conversas, ajusta a frequência de chirps conforme o horário das interações e reduz o brilho no modo Eco.
 - Mantém tarefas, memórias confirmadas, alarmes e configurações na memória não volátil do ESP32. Também oferece timer, Pomodoro, clima e relógio de mesa.
 - Recebe comandos por USB ou Wi-Fi. O serviço Bluetooth LE expõe brilho e configurações de som para clientes pareados.
+
+O [app Android](ciborgue-app/README.md) controla o robô por Wi-Fi e oferece ajustes de brilho e áudio por BLE. O guia inclui o build local do APK com Expo SDK 57.
 
 ## Como funciona
 

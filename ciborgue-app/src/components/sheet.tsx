@@ -7,7 +7,9 @@ import { FeedbackLayer } from './feedback';
 import { useFeedback } from './feedback-context';
 import { useConnectionValue } from '../stores/robot';
 
-export function Sheet({ title, children, onClose, busy }: { title: string; children: ReactNode; onClose: () => void; busy?: boolean }) {
+export function Sheet({ title, children, onClose, busy, offlineMessage = 'Ciborgue offline. Você pode continuar editando e enviar quando reconectar.' }: {
+  title: string; children: ReactNode; onClose: () => void; busy?: boolean; offlineMessage?: string;
+}) {
   const c = usePalette();
   const { bottom } = useSafeAreaInsets();
   const { height } = useWindowDimensions();
@@ -35,7 +37,7 @@ export function Sheet({ title, children, onClose, busy }: { title: string; child
           </Pressable>
         </Row>
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.content}>
-          {!online && <Notice failed text="Ciborgue offline. Você pode continuar editando e enviar quando reconectar." />}
+          {!online && <Notice failed text={offlineMessage} />}
           {children}
         </ScrollView>
       </View>

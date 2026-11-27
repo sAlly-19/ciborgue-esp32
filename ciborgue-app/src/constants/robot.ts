@@ -1,3 +1,5 @@
+import { extraFaces } from './extra-faces.ts';
+
 export const states = {
   BOOT: 'Inicialização', IDLE: 'Ocioso', LISTEN: 'Ouvindo', THINK: 'Pensando', SPEAK: 'Falando',
   ALERT: 'Alerta', CUSTOM: 'Personalizado', PORTAL: 'Portal',
@@ -11,12 +13,16 @@ export const emotions = {
   ...legacyEmotions,
   CURIOUS: 'Curioso', BORED: 'Entediado', SILENT: 'Silencioso', ANGEL: 'Anjinho',
   COOL: 'Chavoso', CRAZY: 'Louco', LIAR: 'Mentiroso',
+  ...Object.fromEntries(Object.entries(extraFaces).map(([id, face]) => [id, face.label])) as Record<keyof typeof extraFaces, string>,
 };
-export const sounds = {
+export const legacySounds = {
   boot: 'Inicialização', wake: 'Despertar', happy: 'Feliz', love: 'Carinho', sad: 'Triste', angry: 'Bravo',
   surprised: 'Surpreso', wink: 'Piscadinha', think: 'Pensando', alert: 'Alerta', pomo_focus: 'Foco',
   pomo_break: 'Pausa', sleep: 'Sono', offline: 'Offline', online: 'Online', idle_chirp: 'Chirp ocioso',
   fear: 'Medo', disgust: 'Nojo', contempt: 'Desprezo', shame: 'Vergonha', despair: 'Desespero', malice: 'Travesso',
+};
+export const sounds = {
+  ...legacySounds, whistle: 'Assobio', blow: 'Sopro', sigh: 'Suspiro', laugh: 'Riso',
 };
 export const effects = { SOLID: 'Fixo', PULSE: 'Pulsar', RAINBOW: 'Arco-íris', ALERT: 'Alerta' };
 export const namedEffects = { SOLID: 'solido', PULSE: 'pulsar', RAINBOW: 'arco_iris', ALERT: 'alerta' };

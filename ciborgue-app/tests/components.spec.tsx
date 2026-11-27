@@ -9,7 +9,7 @@ import { ExpressionControls } from '../src/components/robot-controls';
 import Settings from '../src/app/configuracoes';
 import Chat from '../src/app/chat';
 import Dashboard from '../src/app/index';
-import { Action, Card, ConnectionLine, Screen, Selection, Toggle, Txt } from '../src/components/ui';
+import { Action, Card, ConnectionLine, Grid, Screen, Selection, Toggle, Txt } from '../src/components/ui';
 
 vi.mock('react-native', () => ({
   Text: 'Text',
@@ -23,10 +23,11 @@ vi.mock('react-native', () => ({
   Animated: {
     View: 'AnimatedView',
     Value: class { stopAnimation() {} setValue() {} },
-    timing: () => ({ start: (cb?: () => void) => cb?.() }),
+    timing: (...args: unknown[]) => { timings(...args); return { start: (cb?: () => void) => cb?.() }; },
+    parallel: () => ({ start() {}, stop() {} }),
     sequence: () => ({ start: (cb?: () => void) => cb?.() }),
   },
-  AccessibilityInfo: { isReduceMotionEnabled: async () => true, addEventListener: () => ({ remove() {} }) },
+  AccessibilityInfo: { isReduceMotionEnabled: async () => reduceMotion, addEventListener: () => ({ remove() {} }) },
   Keyboard: { isVisible: () => false, addListener: (event: string, handler: () => void) => {
     keyboardListeners.set(event, handler);
     return { remove: () => keyboardListeners.delete(event) };
@@ -35,8 +36,9 @@ vi.mock('react-native', () => ({
   PanResponder: {
     create: (config: unknown) => ({ panHandlers: { _panConfig: config } }),
   },
-  StyleSheet: { create: (style: unknown) => style },
+  StyleSheet: { create: (style: unknown) => style, flatten: (style: unknown) => style },
   useColorScheme: () => 'dark',
+  useWindowDimensions: () => ({ width: 360, height: 800, fontScale, scale: 1 }),
 }));
 vi.mock('expo-router', () => ({
   useRouter: () => ({ navigate: vi.fn() }),
@@ -71,15 +73,20 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let mockConnection: { host?: string; online: boolean; syncing: boolean; ready: boolean; error: string } = {
   host: '192.168.1.50', online: false, syncing: false, ready: true, error: 'Confira o Wi-Fi.',
 };
-const robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 2 };
+const robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 2, capabilities: { emotions: null as string[] | null } };
 const sendCommand = vi.fn();
 const keyboardListeners = new Map<string, () => void>();
+const timings = vi.fn();
+let reduceMotion = true;
+let fontScale = 1;
 let component: ReactTestRenderer | undefined;
 
 afterEach(() => {
   if (component) act(() => component?.unmount());
   component = undefined;
   vi.useRealTimers();
+  reduceMotion = true;
+  fontScale = 1;
 });
 
 test('a linha de conexão mantém o estado online estável durante a consulta periódica', () => {
@@ -107,6 +114,36 @@ test('o cabeçalho fica fora da rolagem e mostra a conexão própria do Bluetoot
 test('o botão indisponível tem semântica acessível', () => {
   act(() => { component = create(<Action title="Salvar" disabled onPress={vi.fn()} />); });
   expect(component?.toJSON()).toMatchObject({ props: { accessibilityRole: 'button', accessibilityState: { disabled: true }, disabled: true } });
+});
+
+test('a grade mantém colunas iguais e vira coluna única com fonte ampliada', () => {
+  const render = () => <Grid role="radiogroup" minCell={133} maxColumns={3}><Txt>A</Txt><Txt>B</Txt></Grid>;
+  act(() => { component = create(render()); });
+  const grid = () => component!.root.findByProps({ accessibilityRole: 'radiogroup' });
+  act(() => grid().props.onLayout({ nativeEvent: { layout: { width: 300 } } }));
+  const widths = () => grid().findAll(node => node.props.style?.width !== undefined).map(node => node.props.style.width);
+  expect(widths()).toEqual([144, 144]);
+  fontScale = 1.5;
+  act(() => component?.update(render()));
+  expect(widths()).toEqual(['100%', '100%']);
+});
+
+test('Expressões inclui novidades anunciadas e sinaliza opções ainda não confirmadas', () => {
+  act(() => { component = create(<ExpressionControls />); });
+  const options = () => component!.root.findAllByType(Selection).map(item => item.props.label);
+  expect(options()).toContain('Curioso · Não confirmado');
+  expect(options()).toContain('Perplexo · Não confirmado');
+  robotStatus.capabilities.emotions = ['CURIOUS', 'PERPLEXED', 'NEW_FACE'];
+  try {
+    act(() => component?.update(<ExpressionControls />));
+    expect(options()).toContain('Curioso');
+    expect(options()).toContain('Perplexo');
+    expect(options()).toContain('Cético · Não confirmado');
+    expect(options()).toContain('New face');
+    expect(options()).toContain('Feliz · Não confirmado');
+  } finally {
+    robotStatus.capabilities.emotions = null;
+  }
 });
 
 test('a prévia de expressão mantém o rascunho offline e só envia após Aplicar', async () => {
@@ -167,12 +204,32 @@ test('o Dock seleciona o destino pai e desaparece com o teclado aberto', async (
   await act(async () => { component = create(<Dock {...props} />); });
   const tab = (label: string) => component!.root.findByProps({ accessibilityRole: 'tab', accessibilityLabel: label });
   expect(tab('Rotina').props.accessibilityState.selected).toBe(true);
+  const labels = () => component!.root.findAllByProps({ numberOfLines: 1 }).map(item => item.props.children);
+  expect(labels()).toEqual(['Início', 'Rotina', 'IA', 'Ajustes']);
+  for (const title of ['Início', 'Rotina', 'IA', 'Ajustes']) expect(tab(title)).toBeDefined();
+  timings.mockClear();
+  act(() => component!.root.findAll(node => typeof node.props.onLayout === 'function')[0].props.onLayout({ nativeEvent: { layout: { width: 300 } } }));
   act(() => tab('Início').props.onPress());
   expect(navigate).toHaveBeenCalledWith('index');
   act(() => keyboardListeners.get('keyboardDidShow')?.());
   expect(component?.toJSON()).toBe(null);
   act(() => keyboardListeners.get('keyboardDidHide')?.());
   expect(tab('Rotina').props.accessibilityState.selected).toBe(true);
+  act(() => component?.update(<Dock {...props} state={{ ...props.state, index: 2 }} />));
+  expect(labels()).toEqual(['Início', 'Rotina', 'IA', 'Ajustes']);
+  expect(tab('IA').props.accessibilityState.selected).toBe(true);
+  expect(timings).not.toHaveBeenCalled();
+});
+
+test('o Dock anima posição e largura juntas ao trocar de aba', async () => {
+  reduceMotion = false;
+  const routes = ['index', 'tempo', 'chat', 'configuracoes'].map(name => ({ key: name, name }));
+  const props = { state: { index: 0, routes }, navigation: {} } as unknown as ComponentProps<typeof Dock>;
+  await act(async () => { component = create(<Dock {...props} />); });
+  act(() => component!.root.findAll(node => typeof node.props.onLayout === 'function')[0].props.onLayout({ nativeEvent: { layout: { width: 300 } } }));
+  timings.mockClear();
+  act(() => component?.update(<Dock {...props} state={{ ...props.state, index: 2 }} />));
+  expect(timings.mock.calls.map(call => call[1].toValue)).toEqual([60, 60, 120, 60, 120, 120]);
 });
 
 test('a contagem desce com o relógio e nunca fica negativa', () => {

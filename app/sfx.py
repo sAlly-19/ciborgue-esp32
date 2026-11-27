@@ -4,9 +4,27 @@ import threading
 import sounddevice as sd
 
 
-def synthesize_robot_sfx(kind: str, sample_rate: int = 24000) -> bytes:
+EXPRESSION_SOUNDS = {
+    "WHISTLING": "whistle",
+    "BLOWING": "blow",
+    "RELIEVED": "sigh",
+    "LAUGHING_HARD": "laugh",
+}
+
+EXTRA_SOUNDS = {
+    "whistle": ([(1350, 1820, 0.12), (1770, 1400, 0.14)], 0.04, 0.02, 6, 10),
+    "blow": ([(0, 0, 0.32)], 1.0, 0.25, 0, 0),
+    "sigh": ([(430, 185, 0.45)], 0.64, 0.25, 4, 8),
+    "laugh": ([(560, 430, 0.075), (510, 385, 0.085), (440, 290, 0.12)], 0.0, 0.25, 9, 20),
+}
+
+
+def synthesize_robot_sfx(kind: str, sample_rate: int = 24000, volume: float = 1.0) -> bytes:
     """Gera chirps e bipes musicais expressivos em PCM 16-bit usando síntese FM suave."""
-    if kind == "wake":
+    air, harmonic, vibrato, depth = 0.0, 0.25, 6, 18
+    if kind in EXTRA_SOUNDS:
+        notes, air, harmonic, vibrato, depth = EXTRA_SOUNDS[kind]
+    elif kind == "wake":
         notes = [(520, 780, 0.07), (820, 1280, 0.11)]
     elif kind == "happy":
         notes = [(587, 659, 0.06), (784, 987, 0.06), (1046, 1318, 0.10)]
@@ -38,28 +56,39 @@ def synthesize_robot_sfx(kind: str, sample_rate: int = 24000) -> bytes:
         notes = [(600, 880, 0.08)]
 
     buf = array.array("h")
+    amplitude = 6500 * max(0.0, min(1.0, volume))
     for f0, f1, dur in notes:
         n_samples = int(sample_rate * dur)
         phase = 0.0
+        noise_seed = 1
+        noise = 0.0
         for i in range(n_samples):
             t = i / max(1, n_samples)
             freq = f0 + (f1 - f0) * (t ** 0.85)
-            freq += math.sin(t * math.pi * 6.0) * 18.0
+            freq += math.sin(t * math.pi * vibrato) * depth
             phase += (2.0 * math.pi * freq) / sample_rate
             env = math.sin(t * math.pi) ** 0.65
-            val = math.sin(phase) + 0.25 * math.sin(phase * 2.0)
-            sample = int(max(-32000, min(32000, val * env * 6500)))
+            val = math.sin(phase) + harmonic * math.sin(phase * 2.0)
+            if air > 0:
+                noise_seed = (noise_seed * 1664525 + 1013904223) & 0xFFFFFFFF
+                white = (noise_seed >> 16) / 32768.0 - 1.0
+                noise += 0.24 * (white - noise)
+                val = (1.0 - air) * val + air * 2.0 * noise
+            sample = int(max(-32000, min(32000, val * env * amplitude)))
             buf.append(sample)
         for _ in range(int(sample_rate * 0.015)):
             buf.append(0)
     return buf.tobytes()
 
 
-def play_sfx_async(kind: str):
+def play_sfx_async(kind: str, volume: float = 1.0):
     """Reproduz efeito sonoro de robô em background sem bloquear a interface."""
+    if volume <= 0:
+        return
+
     def _run():
         try:
-            pcm = synthesize_robot_sfx(kind, 24000)
+            pcm = synthesize_robot_sfx(kind, 24000, volume)
             with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
                 out.write(pcm)
         except Exception:

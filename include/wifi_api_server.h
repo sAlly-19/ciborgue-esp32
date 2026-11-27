@@ -140,8 +140,12 @@ private:
         capabilities["memory_proposals"] = true;
         if (display.isPhysicalDisplayReady()) writeDisplayState(doc["display"].to<JsonObject>());
         JsonArray emotions = capabilities["emotions"].to<JsonArray>();
-        for (int i = EMO_NEUTRAL; i <= EMO_LIAR; ++i) {
+        for (int i = EMO_NEUTRAL; i < EMO_COUNT; ++i) {
             emotions.add(emotionToString(static_cast<FaceEmotion>(i)));
+        }
+        JsonArray sounds = capabilities["sounds"].to<JsonArray>();
+        for (int i = SFX_BOOT; i < SFX_COUNT; ++i) {
+            sounds.add(sfxKindToString(static_cast<SfxKind>(i)));
         }
         doc["device"]      = "Ciborgue ESP32-S3 (N16R8)";
         doc["hostname"]    = "ciborgue.local";
@@ -183,6 +187,7 @@ private:
         doc["power_stage"]   = powerStageToString(power.getStage());
         doc["sfx_vol"]       = nvs.getSfxVolume();
         doc["sfx_mute"]      = nvs.isSfxMuted();
+        doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
         doc["sfx_idle"]      = nvs.isSfxIdleEnabled();
         doc["fast_path"]     = nvs.isFastPathEnabled();
         doc["tft_brightness"] = nvs.getTftBrightness();

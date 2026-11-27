@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 from app.config import ENV_PATH, GEMINI_VOICES
 from app.signals import BridgeSignals
 from app.face_canvas import FaceCanvas296x240
+from app.extra_faces import EXTRA_FACES
 from app.serial_bridge import SerialBridgeManager
 from app.audio_tts import AudioTtsManager
 from app.mic_listener import MicrophoneListener, list_input_microphones
@@ -150,10 +151,17 @@ class CiborgueWorkbenchWindow(QMainWindow):
             ("😱 Desespero", "DESPAIR"), ("😈 Malícia", "MALICE"),
             ('Curioso', 'CURIOUS'), ('Tédio', 'BORED'), ('Silêncio', 'SILENT'), ('Anjinho', 'ANGEL'), ('Chavoso', 'COOL'), ('Louco', 'CRAZY'), ('Mentiroso', 'LIAR')
         ]
-        for idx, (label, code) in enumerate(emotions):
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _, c=code: self.serial_bridge.send_cmd(f"CMD:EMOTION={c}"))
-            emo_grid.addWidget(btn, idx // 4, idx % 4)
+        emotions.extend((face[0], code) for code, face in EXTRA_FACES.items())
+        self.cmb_emotion = QComboBox()
+        self.cmb_emotion.setAccessibleName("Expressão do Ciborgue")
+        self.cmb_emotion.setMaxVisibleItems(12)
+        self.cmb_emotion.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_emotion.setMinimumContentsLength(12)
+        for label, code in emotions:
+            self.cmb_emotion.addItem(label, code)
+        self.cmb_emotion.setCurrentIndex(self.cmb_emotion.findData("NEUTRAL"))
+        self.cmb_emotion.activated.connect(self.apply_selected_emotion)
+        emo_grid.addWidget(self.cmb_emotion, 0, 0, 1, 4)
 
         colors = [
             ("🔴 Vermelho", "vermelho,solido"),
@@ -168,25 +176,25 @@ class CiborgueWorkbenchWindow(QMainWindow):
         for idx, (label, cmd_val) in enumerate(colors):
             btn = QPushButton(label)
             btn.clicked.connect(lambda _, v=cmd_val: self.serial_bridge.send_cmd(f"CMD:COLOR={v}"))
-            emo_grid.addWidget(btn, (len(emotions) + 3) // 4 + idx // 4, idx % 4)
+            emo_grid.addWidget(btn, 1 + idx // 4, idx % 4)
 
         # Linha rápida de Widgets / Relógio de Mesa / Humor / Carinho
         self.btn_desk_clock = QPushButton("🕰️ Relógio Mesa")
         self.btn_desk_clock.clicked.connect(self.toggle_desk_clock)
-        emo_grid.addWidget(self.btn_desk_clock, 6, 0)
+        emo_grid.addWidget(self.btn_desk_clock, 3, 0)
 
         btn_w_tasks = QPushButton("📋 Tarefas")
         btn_w_tasks.clicked.connect(lambda: self.face_canvas.show_holographic_widget({"type": "TASKS"}))
-        emo_grid.addWidget(btn_w_tasks, 6, 1)
+        emo_grid.addWidget(btn_w_tasks, 3, 1)
 
         btn_w_mood = QPushButton("💛 Humor")
         btn_w_mood.clicked.connect(self.on_show_mood_card)
-        emo_grid.addWidget(btn_w_mood, 6, 2)
+        emo_grid.addWidget(btn_w_mood, 3, 2)
 
         btn_pet_quick = QPushButton("🤚 Carinho")
         btn_pet_quick.setStyleSheet("background-color: #db2777; color: white;")
         btn_pet_quick.clicked.connect(lambda: self.serial_bridge.send_cmd("CMD:PET"))
-        emo_grid.addWidget(btn_pet_quick, 6, 3)
+        emo_grid.addWidget(btn_pet_quick, 3, 3)
 
         left_col.addWidget(emo_group)
         left_col.addStretch(1)
@@ -447,8 +455,20 @@ class CiborgueWorkbenchWindow(QMainWindow):
         if state == "THINK":
             play_sfx_async("think")
 
+    def apply_selected_emotion(self, index: int):
+        emotion = self.cmb_emotion.itemData(index)
+        if not emotion:
+            return
+        serial = self.serial_bridge.ser
+        if not (self.serial_bridge.wifi_ip or (serial and serial.is_open)):
+            self.on_emotion_changed(emotion)
+        self.serial_bridge.send_cmd(f"CMD:EMOTION={emotion}")
+
     def on_emotion_changed(self, emotion: str):
         self.face_canvas.trigger_emotion_impulse(emotion)
+        index = self.cmb_emotion.findData(emotion)
+        if index >= 0:
+            self.cmb_emotion.setCurrentIndex(index)
 
     def on_led_changed(self, r: int, g: int, b: int, mode: str):
         self.face_canvas.led_rgb = (r, g, b)
@@ -478,7 +498,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
 
         new_emo = data.get("emotion", self.face_canvas.emotion)
         if new_emo != self.face_canvas.emotion:
-            self.face_canvas.trigger_emotion_impulse(new_emo)
+            self.on_emotion_changed(new_emo)
 
         self.face_canvas.led_rgb = (
             data.get("led_r", 0),

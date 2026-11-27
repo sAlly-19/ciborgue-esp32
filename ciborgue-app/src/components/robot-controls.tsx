@@ -3,11 +3,21 @@ import * as Haptics from 'expo-haptics';
 import { useState } from 'react';
 import { Pressable, View } from 'react-native';
 import { ApiError, integer } from '../api/protocol';
-import { colors, effects, emotions, legacyEmotions, namedEffects, sounds, states } from '../constants/robot';
+import { colors, effects, emotions, legacyEmotions, legacySounds, namedEffects, sounds, states } from '../constants/robot';
+import { extraFaces } from '../constants/extra-faces';
 import { send, useRobot } from '../stores/robot';
 import { rgb } from '../utils/format';
 import { Range } from './range';
-import { Action, Choices, Field, Notice, Row, Toggle, Txt, useAction, useDisabled, usePalette, type IconName } from './ui';
+import { Action, Choices, Field, Grid, Notice, Row, Toggle, Txt, useAction, useDisabled, usePalette, type IconName } from './ui';
+
+function catalog(known: Record<string, string>, supported: string[] | null | undefined, legacy: Record<string, string>) {
+  const confirmed = new Set(supported ?? Object.keys(legacy));
+  const items = Object.fromEntries([...new Set([...Object.keys(known), ...confirmed])].map(id => {
+    const title = Object.hasOwn(known, id) ? known[id] : id.replace(/_/g, ' ').toLowerCase().replace(/^./, char => char.toUpperCase());
+    return [id, confirmed.has(id) ? title : `${title} · Não confirmado`];
+  }));
+  return { items, confirmed };
+}
 
 const expressionIcons: Partial<Record<keyof typeof emotions, IconName>> = {
   HAPPY: 'happy-outline', SAD: 'sad-outline', LOVE: 'heart-outline', SURPRISED: 'alert-circle-outline',
@@ -16,6 +26,7 @@ const expressionIcons: Partial<Record<keyof typeof emotions, IconName>> = {
   SHAME: 'hand-left-outline', MALICE: 'flash-outline',
   CURIOUS: 'search-outline', BORED: 'remove-outline', SILENT: 'volume-mute-outline', ANGEL: 'sunny-outline',
   COOL: 'glasses-outline', CRAZY: 'sync-outline', LIAR: 'flag-outline',
+  SKEPTICAL: 'eye-outline', PERPLEXED: 'help-circle-outline',
 };
 
 export function ExpressionControls() {
@@ -23,9 +34,7 @@ export function ExpressionControls() {
   const emotion = useRobot(s => s?.emotion);
   const revision = useRobot(s => s?.revision ?? 1);
   const supported = useRobot(s => s?.capabilities?.emotions);
-  const available = supported
-    ? Object.fromEntries(Object.entries(emotions).filter(([key]) => supported.includes(key)))
-    : legacyEmotions;
+  const { items, confirmed } = catalog(emotions, supported, legacyEmotions);
   const disabled = useDisabled();
   const a = useAction();
   const c = usePalette();
@@ -33,35 +42,40 @@ export function ExpressionControls() {
   const [nextEmotion, setEmotion] = useState<string>();
   const selectedState = nextState ?? state;
   const selectedEmotion = nextEmotion ?? emotion;
+  const previewColor = extraFaces[selectedEmotion as keyof typeof extraFaces]?.color;
   return <>
     <View style={{ borderRadius: 14, padding: 14, backgroundColor: c.bg }}>
       <Row>
         <Ionicons name={expressionIcons[selectedEmotion as keyof typeof emotions] ?? 'scan-outline'} size={28} color={c.accent} />
-        <View>
+        {previewColor && <View accessibilityLabel="Cor da expressão" style={{
+          width: 14, height: 14, borderRadius: 7, backgroundColor: previewColor, borderColor: c.muted, borderWidth: 1,
+        }} />}
+        <View style={{ flex: 1 }}>
           <Txt muted>Prévia</Txt>
-          <Txt>{states[selectedState as keyof typeof states] ?? '—'} · {emotions[selectedEmotion as keyof typeof emotions] ?? '—'}</Txt>
+          <Txt>{states[selectedState as keyof typeof states] ?? '—'} · {(selectedEmotion && items[selectedEmotion]) || '—'}</Txt>
         </View>
       </Row>
     </View>
     <Txt muted>Estado</Txt>
-    <Choices<keyof typeof states> items={states} selected={selectedState ?? ''} disabledKeys={revision < 2 ? ['BOOT'] : undefined} onSelect={value => {
+    <Choices<keyof typeof states> grid items={states} selected={selectedState ?? ''} disabledKeys={revision < 2 ? ['BOOT'] : undefined} onSelect={value => {
       setState(value);
       void Haptics.selectionAsync?.().catch(() => {});
     }} />
     <Txt muted>Emoção</Txt>
-    <Choices items={available} selected={selectedEmotion ?? ''} onSelect={value => {
+    <Choices grid items={items} selected={selectedEmotion ?? ''} onSelect={value => {
       setEmotion(value);
       void Haptics.selectionAsync?.().catch(() => {});
     }} />
     <Notice text={a.notice} failed={a.failed} />
-    <Action title={a.failed ? 'Tentar novamente' : 'Aplicar'} active pending={a.pending} disabled={disabled || (!nextState && !nextEmotion)}
+    <Action title={a.failed ? 'Tentar novamente' : 'Aplicar'} active pending={a.pending}
+      disabled={disabled || (!nextState && !nextEmotion) || (!!nextEmotion && !confirmed.has(nextEmotion)) || (nextState === 'BOOT' && revision < 2)}
       onPress={() => void a.run(async () => {
         if (nextState && nextState !== state) {
           const result = await send('state', { state: nextState });
           if (result.state !== nextState) throw new ApiError('O robô não confirmou o estado selecionado.');
         }
         if (nextEmotion && nextEmotion !== emotion) {
-          if (!Object.hasOwn(available, nextEmotion)) throw new ApiError('Esta expressão não está disponível na placa conectada.');
+          if (!confirmed.has(nextEmotion)) throw new ApiError('Esta expressão não está disponível na placa conectada.');
           const result = await send('emotion', { emotion: nextEmotion });
           if (result.emotion !== nextEmotion) throw new ApiError('O robô não confirmou a expressão selecionada.');
         }
@@ -113,6 +127,8 @@ export function AudioControls() {
   const volume = useRobot(s => s?.volume ?? 0);
   const mute = useRobot(s => s?.mute ?? false);
   const chirps = useRobot(s => s?.chirps ?? false);
+  const availableSounds = useRobot(s => s?.capabilities?.sounds);
+  const { items, confirmed } = catalog(sounds, availableSounds, legacySounds);
   const disabled = useDisabled();
   const a = useAction();
   const [draft, setDraft] = useState<number>();
@@ -141,8 +157,12 @@ export function AudioControls() {
     <Toggle label="Mudo" value={mute} disabled={disabled} onChange={value => apply({ mute: value })} />
     <Toggle label="Chirps ociosos" value={chirps} disabled={disabled} onChange={value => apply({ idle_chirps: value })} />
     <Action title={showSounds ? 'Ocultar sons' : 'Testar um som'} onPress={() => setShowSounds(value => !value)} />
-    {showSounds && <Choices items={sounds} disabled={disabled} onSelect={play => apply({ play })} />}
+    {showSounds && <Grid minCell={133} maxColumns={3}>
+      {Object.entries(items).map(([play, title]) => <Action key={play} title={title} icon="play-outline" fill
+        pending={a.pending && !!retry && 'play' in retry && retry.play === play}
+        disabled={disabled || !confirmed.has(play)} onPress={() => apply({ play })} />)}
+    </Grid>}
     <Notice text={a.notice} failed={a.failed} />
-    {retry && a.failed && <Action title="Tentar novamente" disabled={disabled} onPress={() => apply(retry)} />}
+    {retry && a.failed && <Action title="Tentar novamente" disabled={disabled || ('play' in retry && !confirmed.has(retry.play))} onPress={() => apply(retry)} />}
   </>;
 }

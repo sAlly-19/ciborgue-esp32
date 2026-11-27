@@ -555,7 +555,11 @@ public:
             params["type"] = "OBJECT";
             JsonObject props = params["properties"].to<JsonObject>();
             props["emocao"]["type"] = "STRING";
-            props["emocao"]["description"] = "Emoção: feliz, triste, bravo, surpreso, piscadinha, apaixonado, sonolento, neutro, medo, nojo, desprezo, vergonha, desespero ou malicia.";
+            props["emocao"]["description"] = "Identificador da expressão facial pedida pelo usuário.";
+            JsonArray faceIds = props["emocao"]["enum"].to<JsonArray>();
+            for (int i = EMO_NEUTRAL; i < EMO_COUNT; ++i) {
+                faceIds.add(emotionToString(static_cast<FaceEmotion>(i)));
+            }
             JsonArray req = params["required"].to<JsonArray>();
             req.add("emocao");
         }

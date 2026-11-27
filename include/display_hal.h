@@ -76,7 +76,11 @@ enum MouthKey : uint8_t {
     MK_ANGEL,
     MK_COOL,
     MK_CRAZY,
-    MK_LIAR
+    MK_LIAR,
+#define CIBORGUE_FACE(id, canonical, label, ascii) MK_##id,
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
+    MK_COUNT
 };
 
 /**
@@ -134,6 +138,9 @@ struct FaceMorphEngine {
             case EMO_COOL: return MK_COOL;
             case EMO_CRAZY: return MK_CRAZY;
             case EMO_LIAR: return MK_LIAR;
+#define CIBORGUE_FACE(id, canonical, label, ascii) case EMO_##id: return MK_##id;
+#include "extra_faces.def"
+#undef CIBORGUE_FACE
             default:            return MK_NEUTRAL;
         }
     }
@@ -151,6 +158,14 @@ struct FaceMorphEngine {
             tr = 255.0f;
             tg = ((now / 333) & 1) ? 220.0f : 125.0f;
             tb = 0.0f;
+        } else if (emo >= EMO_CONFUSED && emo < EMO_COUNT) {
+            static_assert(sizeof(bench_face::extraColors) / sizeof(bench_face::extraColors[0]) ==
+                              EMO_COUNT - EMO_CONFUSED,
+                          "Extra colors must match FaceEmotion");
+            const uint32_t rgb = bench_face::extraColors[emo - EMO_CONFUSED];
+            tr = (rgb >> 16) & 255;
+            tg = (rgb >> 8) & 255;
+            tb = rgb & 255;
         } else {
             switch (emo) {
                 case EMO_ANGRY:    tr = 255.0f; tg = 55.0f;  tb = 75.0f;   break;
@@ -177,7 +192,7 @@ struct FaceMorphEngine {
         colG.step(0.14f, 0.78f);
         colB.step(0.14f, 0.78f);
 
-        static_assert(sizeof(bench_face::poses) / sizeof(bench_face::poses[0]) == EMO_LIAR + 1,
+        static_assert(sizeof(bench_face::poses) / sizeof(bench_face::poses[0]) == EMO_COUNT,
                       "Bench poses must match FaceEmotion");
         const auto& pose = bench_face::poses[static_cast<unsigned>(emo)];
         eyeW.target = 76.0f * pose.w_scale;
@@ -1198,7 +1213,7 @@ private:
             return;
         }
 
-        static_assert(sizeof(bench_face::mouths) / sizeof(bench_face::mouths[0]) == MK_LIAR + 1,
+        static_assert(sizeof(bench_face::mouths) / sizeof(bench_face::mouths[0]) == MK_COUNT,
                       "Bench mouths must match MouthKey");
         const auto& asset = bench_face::mouths[static_cast<unsigned>(key)];
         float scaleX = scale;

@@ -18,6 +18,30 @@ npm run android
 
 `npm run build` exporta o bundle Android. `npm run android` compila o APK nativo e o instala. Em sessões seguintes, use `npm start` para abrir o Metro com a build de desenvolvimento instalada. Use `npx expo prebuild --platform android` quando precisar regenerar a configuração nativa. A opção `usesCleartextTraffic` habilita as chamadas HTTP do ESP32 no Android.
 
+## APK local no Windows
+
+O Gradle Wrapper compila o aplicativo com Expo SDK 57 pelo terminal, sem EAS CLI ou Android Studio. Instale o JDK 17 e as [Android SDK Command-Line Tools](https://developer.android.com/studio#command-line-tools-only). No PowerShell, ajuste os caminhos para a instalação local e execute a partir da raiz do repositório.
+
+```powershell
+$env:JAVA_HOME = 'C:\caminho\jdk-17'
+$env:ANDROID_HOME = 'C:\caminho\android-sdk'
+$env:Path = "$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:Path"
+$sdkManager = "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat"
+& $sdkManager --licenses
+& $sdkManager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006'
+
+cd ciborgue-app
+npm ci
+if (-not (Test-Path android/gradlew.bat)) {
+    npx expo prebuild --platform android
+}
+cd android
+.\gradlew.bat :app:assembleRelease
+adb install -r .\app\build\outputs\apk\release\app-release.apk
+```
+
+O arquivo fica em `android/app/build/outputs/apk/release/app-release.apk`, dentro do app. Esse build inclui o bundle JavaScript e o módulo nativo BLE, funciona sem Metro e usa a chave de debug para instalação local.
+
 ## Conexão
 
 1. Conecte o celular à mesma rede Wi-Fi do Ciborgue. Redes de convidados podem isolar os dispositivos.
@@ -35,7 +59,7 @@ npm run android
 
 Em **Ajustes › Bluetooth**, busque pelo Ciborgue, selecione a placa e aceite o pareamento na janela do Android. Se o sistema pedir um PIN, consulte os seis dígitos atuais pela serial com `CMD:BLE_PIN`. Em seguida, ajuste brilho, volume, mudo e chirps e toque em **Salvar no robô**. O app confirma os valores com uma nova leitura do GATT. O nível de brilho 0 apaga a luz de fundo.
 
-O Bluetooth requer um cliente de desenvolvimento Expo com o módulo nativo `react-native-ble-plx`. Atualize o cliente instalado antes de abrir esta tela. O Windows pode continuar servindo o bundle com `npm start`. Android 12 ou posterior pede acesso a dispositivos próximos. Nas versões anteriores, a busca pode exigir localização habilitada. O Bluetooth funciona sem Wi-Fi para esses quatro ajustes.
+O Bluetooth usa o módulo nativo `react-native-ble-plx`, incluído no APK local e no cliente de desenvolvimento após compilar o app. Android 12 ou posterior pede acesso a dispositivos próximos. Nas versões anteriores, a busca pode exigir localização habilitada. O Bluetooth funciona sem Wi-Fi para esses quatro ajustes.
 
 ### Wi-Fi
 

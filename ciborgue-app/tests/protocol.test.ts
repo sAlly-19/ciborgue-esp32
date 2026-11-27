@@ -33,12 +33,15 @@ test('a escrita BLE preserva ajustes não editados e aguarda a confirmação por
 test('a placa antiga tem fallback e a revisão nova informa faces e valores de tela', () => {
   const old = status({ ok: true, state: 'IDLE' });
   assert.equal(old.capabilities.emotions, null);
+  assert.equal(old.capabilities.sounds, null);
   assert.equal(old.display, null);
   const display = { rotation: 3, inverted: true, brightness: 35 };
   const updated = status({ ok: true, state: 'IDLE', api_revision: 3, display,
-    capabilities: { display: true, lip_sync: true, memory_proposals: true, emotions: ['NEUTRAL', 'CURIOUS', 'BORED', 'SILENT', 'ANGEL', 'COOL', 'CRAZY', 'LIAR'] } });
+    capabilities: { display: true, lip_sync: true, memory_proposals: true, emotions: ['NEUTRAL', 'CURIOUS', 'BORED', 'SILENT', 'ANGEL', 'COOL', 'CRAZY', 'LIAR'],
+      sounds: ['happy', 'new_chime', 'new_chime', 'invalid value', 1] } });
   assert.deepEqual(updated.display, display);
   assert.equal(updated.capabilities.emotions?.at(-1), 'LIAR');
+  assert.deepEqual(updated.capabilities.sounds, ['happy', 'new_chime']);
   assert.deepEqual(displaySettings({ ok: true, ...display }), display);
   assert.throws(() => displaySettings({ ok: true, ...display, brightness: 256 }));
 });

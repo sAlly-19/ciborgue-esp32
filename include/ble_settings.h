@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <WiFi.h>
 #include <BLEDevice.h>
 #include <BLESecurity.h>
 #include "nvs_config.h"
@@ -27,6 +28,7 @@ class BleSettings final : private BLECharacteristicCallbacks,
     std::atomic<uint16_t> connection{disconnected};
     std::atomic<bool> advertiseAgain{false};
     std::atomic<bool> acceptWrites{false};
+    std::atomic<bool> portalSuspended{false};
     std::atomic<uint32_t> cached{0};
     uint32_t pin = 0;
 
@@ -73,12 +75,15 @@ public:
         : nvs(config), power(powerManager) {}
 
     void begin() {
-        if (!nvs.isBleEnabled() || server) return;
+        if (!nvs.isBleEnabled() || portalSuspended.load() || server) return;
         if (!pending) pending = xQueueCreate(1, sizeof(Packet));
         if (!pending) {
             Serial.println("ERR:BLE_QUEUE");
             return;
         }
+
+        // Coexistencia Wi-Fi + BLE no ESP-IDF exige Wi-Fi modem sleep ativo
+        WiFi.setSleep(WIFI_PS_MIN_MODEM);
 
         pin = 100000 + esp_random() % 900000;
         BLEDevice::init("Ciborgue");
@@ -104,13 +109,42 @@ public:
         advertising->setScanResponse(true);
         acceptWrites.store(true);
         advertising->start();
+        Serial.println("EVT:LOG=BLE GATT iniciado e anunciando (Ciborgue).");
+    }
+
+    void setPortalSuspended(bool suspended) {
+        const bool wasSuspended = portalSuspended.exchange(suspended);
+        if (suspended) {
+            acceptWrites.store(false);
+            if (server) {
+                BLEDevice::stopAdvertising();
+                xQueueReset(pending);
+                const uint16_t id = connection.load();
+                if (id != disconnected) server->disconnect(id);
+                if (!wasSuspended) {
+                    Serial.println("EVT:LOG=BLE pausado temporariamente enquanto o Portal Cativo esta aberto.");
+                }
+            }
+            return;
+        }
+
+        if (!nvs.isBleEnabled()) return;
+        acceptWrites.store(true);
+        if (!server) {
+            begin();
+        } else if (wasSuspended && !isConnected()) {
+            BLEDevice::startAdvertising();
+            Serial.println("EVT:LOG=BLE retomado apos encerramento do Portal Cativo.");
+        }
     }
 
     void setEnabled(bool enabled) {
         const bool alreadyEnabled = nvs.isBleEnabled();
         nvs.saveBleEnabled(enabled);
-        acceptWrites.store(enabled);
+        const bool suspended = portalSuspended.load();
+        acceptWrites.store(enabled && !suspended);
         if (enabled) {
+            if (suspended) return;
             if (!server) begin();
             else if (!alreadyEnabled && !isConnected()) BLEDevice::startAdvertising();
         } else if (server) {
@@ -124,7 +158,7 @@ public:
     void update() {
         if (!server) return;
         const bool shouldAdvertise = advertiseAgain.exchange(false);
-        if (!nvs.isBleEnabled()) {
+        if (!nvs.isBleEnabled() || portalSuspended.load()) {
             xQueueReset(pending);
             return;
         }

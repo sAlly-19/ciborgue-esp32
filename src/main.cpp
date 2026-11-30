@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_system.h>
 #include "config.h"
 #include "robot_types.h"
 #include "nvs_config.h"
@@ -52,8 +53,41 @@ static size_t serialPos = 0;
 static unsigned long lastTelemetryMillis = 0;
 static unsigned long alertStartMillis = 0;
 static unsigned long lastTimerSyncMillis = 0;
+static bool bootStabilityCleared = false;
+
+static constexpr uint32_t RTC_BOOT_MAGIC = 0xC1B09E01UL;
+RTC_DATA_ATTR uint32_t rtcBootMagic = 0;
+RTC_DATA_ATTR uint8_t  rtcAbnormalResetCount = 0;
 
 BleSettings bleSettings(nvsConfig, powerManager);
+
+static const char* resetReasonToString(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:   return "POWERON";
+        case ESP_RST_EXT:       return "EXT";
+        case ESP_RST_SW:        return "SW";
+        case ESP_RST_PANIC:     return "PANIC";
+        case ESP_RST_INT_WDT:   return "INT_WDT";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT";
+        case ESP_RST_WDT:       return "WDT";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "UNKNOWN";
+    }
+}
+
+static bool isAbnormalResetReason(esp_reset_reason_t reason) {
+    return reason == ESP_RST_PANIC ||
+           reason == ESP_RST_INT_WDT ||
+           reason == ESP_RST_TASK_WDT ||
+           reason == ESP_RST_WDT ||
+           reason == ESP_RST_BROWNOUT;
+}
+
+void onPortalStateChanged(bool active) {
+    bleSettings.setPortalSuspended(active);
+}
 
 void notifyUserActivity() {
     powerManager.registerActivity();
@@ -216,8 +250,10 @@ void animTask(void* pvParameters) {
         ledController.update(currentState);
         displayHal.update();
         const TickType_t frameTicks = pdMS_TO_TICKS(16);
+        const TickType_t minYieldTicks = pdMS_TO_TICKS(4);
         const TickType_t elapsed = xTaskGetTickCount() - frameStart;
-        vTaskDelay(elapsed < frameTicks ? frameTicks - elapsed : 1);
+        const TickType_t waitTicks = (elapsed + minYieldTicks < frameTicks) ? (frameTicks - elapsed) : minYieldTicks;
+        vTaskDelay(waitTicks);
     }
 }
 
@@ -660,9 +696,29 @@ void setup() {
     Serial.println("   ROBO CIBORGUE ESP32-S3 (CEREBRO AUTONOMO)  ");
     Serial.println("==============================================");
 
+    const esp_reset_reason_t resetReason = esp_reset_reason();
+    if (rtcBootMagic != RTC_BOOT_MAGIC) {
+        rtcBootMagic = RTC_BOOT_MAGIC;
+        rtcAbnormalResetCount = 0;
+    }
+    if (isAbnormalResetReason(resetReason)) {
+        if (rtcAbnormalResetCount < 255) rtcAbnormalResetCount++;
+    } else {
+        rtcAbnormalResetCount = 0;
+    }
+    const bool safeBootMode = (rtcAbnormalResetCount >= 2);
+
+    Serial.printf("EVT:LOG=Boot motivo=%s resets_anormais=%u heap_livre=%uKB maior_bloco=%uKB psram=%uKB\n",
+                  resetReasonToString(resetReason),
+                  (unsigned)rtcAbnormalResetCount,
+                  (unsigned)(ESP.getFreeHeap() / 1024),
+                  (unsigned)(ESP.getMaxAllocHeap() / 1024),
+                  (unsigned)(ESP.getFreePsram() / 1024));
+
     nvsConfig.begin();
     ledController.begin();
-    displayHal.begin(nvsConfig.getTftBrightness());
+    const uint8_t bootBrightness = safeBootMode ? min(uint8_t{90}, nvsConfig.getTftBrightness()) : nvsConfig.getTftBrightness();
+    displayHal.begin(bootBrightness);
     audioHal.begin();
     sfxSynth.begin();
     memoryManager.begin();
@@ -670,17 +726,21 @@ void setup() {
     personalityManager.begin();
     alarmManager.begin();
     powerManager.begin();
-    bleSettings.begin();
 
     sfxSynth.play(SFX_BOOT);
 
     // Inicia task de animação em segundo plano no Core 0
     xTaskCreatePinnedToCore(animTask, "AnimTask", 8192, NULL, 1, NULL, 0);
 
-    if (nvsConfig.hasWifiCredentials() && nvsConfig.connectWifi(WIFI_BOOT_CONNECT_TIMEOUT_MS)) {
+    if (safeBootMode) {
+        Serial.println("EVT:LOG=Modo Seguro ativado apos resets anormais consecutivos: Portal Cativo automatico e BLE adiados.");
+        displayHal.setNetBadge("SAFE");
+        bleSettings.setPortalSuspended(true);
+    } else if (nvsConfig.hasWifiCredentials() && nvsConfig.connectWifi(WIFI_BOOT_CONNECT_TIMEOUT_MS)) {
         displayHal.setNetBadge("");
         wifiApiServer.ensureHttpStarted();
         wifiApiServer.ensureStaServicesStarted();
+        bleSettings.setPortalSuspended(false);
     } else {
         Serial.println("EVT:LOG=Sem Wi-Fi ativo no boot -> Abrindo Portal Cativo 'Ciborgue-Setup'...");
         captivePortal.startPortal(false);
@@ -777,6 +837,11 @@ void loop() {
 
     wifiApiServer.handleClient();
     bleSettings.update();
+
+    if (!bootStabilityCleared && millis() >= 30000UL) {
+        bootStabilityCleared = true;
+        rtcAbnormalResetCount = 0;
+    }
 
     if (millis() - lastTelemetryMillis > 5000) {
         lastTelemetryMillis = millis();

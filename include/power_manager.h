@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_bt.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
 #include <driver/uart.h>
@@ -129,7 +130,8 @@ public:
             stage = PWR_AWAKE;
             display.setBrightness(nvs.getTftBrightness());
             led.setBrightnessScale(1.0f);
-            WiFi.setSleep(false);
+            const bool btActive = (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) || nvs.isBleEnabled();
+            WiFi.setSleep(btActive ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
             setRobotEmotion(EMO_NEUTRAL);
             personality.onRested();
             Serial.println("EVT:SLEEP=AWAKE");

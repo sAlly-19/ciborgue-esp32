@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_bt.h>
 #include <WebServer.h>
 #include <WiFiUdp.h>
 #include <lwip/sockets.h>
@@ -14,10 +15,13 @@
 #include "display_hal.h"
 #include "sfx_synth.h"
 
+extern volatile bool animPaused;
+extern volatile bool animIsParked;
 extern void setRobotState(RobotState newState);
 extern void notifyUserActivity();
 extern void sendTelemetryPacket();
 extern void ensureHttpServerReady();
+extern void onPortalStateChanged(bool active);
 
 /**
  * Servidor DNS cativo zero-malloc com suporte a EDNS0 (ARCount > 0) e NODATA limpo para AAAA/HTTPS.
@@ -381,23 +385,56 @@ public:
         active = true;
         nvs.setPortalActive(true);
         nvs.setPortalManual(manual);
+        onPortalStateChanged(true);
 
-        WiFi.setSleep(false);
+        // Coexistencia ESP-IDF: nunca desativar Wi-Fi modem sleep com controlador BT habilitado
+        const bool btActive = (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) || nvs.isBleEnabled();
+        WiFi.setSleep(btActive ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+
+        // Pausa breve da animacao SPI 40MHz e reducao temporaria do backlight para suavizar pico RF do SoftAP
+        const bool prevAnimPaused = animPaused;
+        const uint8_t prevBrightness = display.getBrightness();
+        if (!prevAnimPaused) {
+            animPaused = true;
+            unsigned long parkStart = millis();
+            while (!animIsParked && (millis() - parkStart < 80UL)) {
+                delay(2);
+            }
+        }
+        if (prevBrightness > 40) {
+            display.setBrightness(40);
+        }
+
+        Serial.printf("EVT:LOG=[PORTAL] Subindo SoftAP (bt=%d heap=%uKB maior_bloco=%uKB)...\n",
+                      btActive ? 1 : 0,
+                      (unsigned)(ESP.getFreeHeap() / 1024),
+                      (unsigned)(ESP.getMaxAllocHeap() / 1024));
+
         bool keepStaOnline = (manual && nvs.isWifiConnected());
         if (!keepStaOnline) {
             nvs.stopStaScanning();
-            WiFi.mode(WIFI_OFF);
-            delay(100);
+            if (WiFi.getMode() != WIFI_OFF) {
+                WiFi.setTxPower(WIFI_POWER_11dBm);
+            }
             WiFi.mode(WIFI_AP);
             delay(100);
+            WiFi.setTxPower(WIFI_POWER_11dBm);
         } else {
+            WiFi.setTxPower(WIFI_POWER_11dBm);
             WiFi.mode(WIFI_AP_STA);
             delay(100);
         }
 
         bool apOk = WiFi.softAP(CAPTIVE_AP_SSID, nullptr, 6, 0, 4);
-        delay(250);
+        delay(200);
         WiFi.setTxPower(WIFI_POWER_15dBm);
+
+        if (prevBrightness > 40) {
+            display.setBrightness(prevBrightness);
+        }
+        if (!prevAnimPaused) {
+            animPaused = false;
+        }
 
         IPAddress apIp(192, 168, 4, 1);
         IPAddress apMask(255, 255, 255, 0);
@@ -445,6 +482,7 @@ public:
         display.setNetBadge(nvs.isWifiConnected() ? "" : "OFFLINE");
         display.setSubtitle("Ciborgue Pronto");
         setRobotState(STATE_IDLE);
+        onPortalStateChanged(false);
 
         Serial.println("EVT:PORTAL=0");
         Serial.println("EVT:LOG=Portal Cativo encerrado.");

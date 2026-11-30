@@ -1,4 +1,5 @@
 import os
+import html
 import json
 import time
 import socket
@@ -516,3 +517,17 @@ class SerialBridgeManager:
                 self.signals.log_message.emit(f"<span style='color:#fbbf24'>⏰ Timer agendado no ESP32: {rem_s}s ({label or 'Timer'})</span>")
             else:
                 self.signals.log_message.emit("<span style='color:#94a3b8'>⏰ Timer finalizado no ESP32.</span>")
+        else:
+            raw_markers = (
+                "rst:",
+                "Brownout",
+                "Guru Meditation",
+                "abort()",
+                "assert failed",
+                "Task watchdog",
+                "Interrupt wdt",
+                "wifi:Error!",
+            )
+            if any(marker in line for marker in raw_markers):
+                safe_line = html.escape(line)
+                self.signals.log_message.emit(f"<span style='color:#f87171'>[ESP32-SYS] {safe_line}</span>")

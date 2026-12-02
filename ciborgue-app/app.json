@@ -4,17 +4,48 @@
     "slug": "ciborgue-app",
     "scheme": "ciborgueapp",
     "version": "1.0.0",
+    "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
-    "android": { "package": "com.ciborgue.app" },
+    "android": {
+      "package": "com.ciborgue.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#101518"
+      },
+      "permissions": [
+        "android.permission.REQUEST_INSTALL_PACKAGES"
+      ]
+    },
     "plugins": [
       "expo-router",
-      ["expo-build-properties", { "android": { "usesCleartextTraffic": true } }],
-      ["react-native-ble-plx", {
-        "neverForLocation": true,
-        "isBackgroundEnabled": false,
-        "bluetoothAlwaysPermission": "Permita o Bluetooth para configurar seu Ciborgue."
-      }]
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "react-native-ble-plx",
+        {
+          "neverForLocation": true,
+          "isBackgroundEnabled": false,
+          "bluetoothAlwaysPermission": "Permita o Bluetooth para configurar seu Ciborgue."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#101518",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180
+        }
+      ]
     ],
-    "web": { "output": "single" }
+    "web": {
+      "output": "single",
+      "favicon": "./assets/favicon.png"
+    }
   }
 }

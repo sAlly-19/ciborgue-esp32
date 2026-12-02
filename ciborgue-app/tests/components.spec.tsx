@@ -15,7 +15,9 @@ vi.mock('react-native', () => ({
   Text: 'Text',
   TextInput: 'TextInput',
   View: 'View',
+  Image: 'Image',
   Modal: 'Modal',
+  KeyboardAvoidingView: 'KeyboardAvoidingView',
   ScrollView: 'ScrollView',
   RefreshControl: 'RefreshControl',
   Pressable: 'Pressable',
@@ -36,10 +38,14 @@ vi.mock('react-native', () => ({
   PanResponder: {
     create: (config: unknown) => ({ panHandlers: { _panConfig: config } }),
   },
-  StyleSheet: { create: (style: unknown) => style, flatten: (style: unknown) => style },
+  StyleSheet: { create: (style: unknown) => style, flatten: (style: unknown) => style, hairlineWidth: 0.5, absoluteFill: {} },
   useColorScheme: () => 'dark',
   useWindowDimensions: () => ({ width: 360, height: 800, fontScale, scale: 1 }),
 }));
+vi.mock('expo-constants', () => ({ default: { expoConfig: { version: '1.0.0' } } }));
+vi.mock('expo-file-system', () => ({ File: class {}, Paths: { cache: 'file:///cache' } }));
+vi.mock('expo-crypto', () => ({ digest: vi.fn(), CryptoDigestAlgorithm: { SHA256: 'SHA-256' } }));
+vi.mock('expo-intent-launcher', () => ({ startActivityAsync: vi.fn() }));
 vi.mock('expo-router', () => ({
   useRouter: () => ({ navigate: vi.fn() }),
   useFocusEffect: (cb: () => void) => {
@@ -116,16 +122,20 @@ test('o botão indisponível tem semântica acessível', () => {
   expect(component?.toJSON()).toMatchObject({ props: { accessibilityRole: 'button', accessibilityState: { disabled: true }, disabled: true } });
 });
 
-test('a grade mantém colunas iguais e vira coluna única com fonte ampliada', () => {
+test('a grade mantém colunas iguais em linhas flexbox e vira coluna única com fonte ampliada', () => {
   const render = () => <Grid role="radiogroup" minCell={133} maxColumns={3}><Txt>A</Txt><Txt>B</Txt></Grid>;
   act(() => { component = create(render()); });
   const grid = () => component!.root.findByProps({ accessibilityRole: 'radiogroup' });
   act(() => grid().props.onLayout({ nativeEvent: { layout: { width: 300 } } }));
-  const widths = () => grid().findAll(node => node.props.style?.width !== undefined).map(node => node.props.style.width);
-  expect(widths()).toEqual([144, 144]);
+  const rows = () => grid().findAll(node => Array.isArray(node.props.style) && node.props.style.some((s: Record<string, unknown>) => s?.flexDirection === 'row'));
+  const flexCells = () => grid().findAll(node => node.props.style?.flex === 1 && node.props.style?.minWidth === 0);
+  const singleCells = () => grid().findAll(node => node.props.style?.width === '100%' && !Array.isArray(node.props.style) && node.props.style?.flexDirection !== 'row');
+  expect(rows()).toHaveLength(1);
+  expect(flexCells()).toHaveLength(2);
   fontScale = 1.5;
   act(() => component?.update(render()));
-  expect(widths()).toEqual(['100%', '100%']);
+  expect(rows()).toHaveLength(0);
+  expect(singleCells()).toHaveLength(2);
 });
 
 test('Expressões inclui novidades anunciadas e sinaliza opções ainda não confirmadas', () => {

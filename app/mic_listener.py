@@ -110,7 +110,7 @@ class MicrophoneListener:
                     dtype="int16"
                 ) as stream:
                     self.signals.log_message.emit(
-                        "🎤 <b>Microfone pronto!</b> Diga <b>'Ciborgue'</b> (ou clique em '🎤 Ouvir Agora')."
+                        "<b>[Voz] Microfone pronto.</b> Diga <b>'Ciborgue'</b> (ou clique em 'Ouvir Agora')."
                     )
 
                     noise_floor = 180.0
@@ -164,7 +164,7 @@ class MicrophoneListener:
                                     silence_blocks = 0
 
             except Exception as e:
-                self.signals.log_message.emit(f"⚠️ Erro no microfone ({e}). Tentando novamente em 3s...")
+                self.signals.log_message.emit(f"[Voz] Erro no microfone ({e}). Tentando novamente em 3s...")
                 time.sleep(3.0)
 
     def _transcribe_fallback_gemini(self, audio_data: sr.AudioData) -> str:
@@ -225,11 +225,11 @@ class MicrophoneListener:
                     return
 
                 final_cmd = comando if wake_matched else texto
-                self.signals.log_message.emit(f"<b style='color:#a7f3d0'>🎤 VOCÊ (Voz):</b> {final_cmd}")
+                self.signals.log_message.emit(f"<b style='color:#a7f3d0'>VOCE (Voz):</b> {final_cmd}")
                 self.send_serial(f"MIC:{final_cmd}")
             else:
                 self.signals.log_message.emit(
-                    f"<span style='color:#64748b'>[Voz ignorada sem Wake Word: \"{texto}\" — diga 'Ciborgue' antes ou clique em '🎤 Ouvir Agora']</span>"
+                    f"<span style='color:#64748b'>[Voz ignorada sem Wake Word: \"{texto}\" — diga 'Ciborgue' antes ou clique em 'Ouvir Agora']</span>"
                 )
         except Exception as e:
-            self.signals.log_message.emit(f"⚠️ Erro no reconhecimento de voz: {e}")
+            self.signals.log_message.emit(f"[Voz] Erro no reconhecimento de voz: {e}")

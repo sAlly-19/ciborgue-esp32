@@ -4,7 +4,7 @@ import random
 from PySide6.QtCore import Qt, QTimer, QRectF, QPointF
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QFont, QPainterPath,
-    QLinearGradient, QRadialGradient
+    QLinearGradient, QRadialGradient, QImage
 )
 from PySide6.QtWidgets import QWidget
 
@@ -136,9 +136,10 @@ class FaceCanvas296x240(QWidget):
     LOGICAL_H = SCREEN_LOGICAL_H
     SCALE = SCREEN_PREVIEW_SCALE
 
-    def __init__(self, on_pet_callback=None, on_tap_callback=None, parent=None):
+    def __init__(self, on_pet_callback=None, on_tap_callback=None, parent=None, preview_scale: float | None = None):
         super().__init__(parent)
-        self.setFixedSize(self.LOGICAL_W * self.SCALE, self.LOGICAL_H * self.SCALE)
+        self.SCALE = float(preview_scale) if preview_scale is not None else float(self.SCALE)
+        self.setFixedSize(int(round(self.LOGICAL_W * self.SCALE)), int(round(self.LOGICAL_H * self.SCALE)))
         self.setCursor(Qt.PointingHandCursor)
         self.on_pet_callback = on_pet_callback
         self.on_tap_callback = on_tap_callback
@@ -247,6 +248,29 @@ class FaceCanvas296x240(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.on_frame)
         self.timer.start(16)  # ~60 FPS
+        self.camera_image: QImage | None = None
+
+    def show_camera_frame(
+        self,
+        jpeg_bytes: bytes,
+        label: str,
+        badge: str = "AO VIVO",
+        caption: str = "",
+        duration_sec: float = 15.0,
+    ):
+        img = QImage.fromData(jpeg_bytes)
+        if not img.isNull():
+            self.camera_image = img
+        self.show_holographic_widget(
+            {
+                "type": "CAMERA",
+                "label": label,
+                "badge": badge,
+                "caption": caption,
+                "image": self.camera_image,
+            },
+            duration_sec=duration_sec,
+        )
 
     def mousePressEvent(self, event):
         logical_y = event.position().y() / self.SCALE
@@ -868,6 +892,8 @@ class FaceCanvas296x240(QWidget):
             effective_widget = {"type": "DESK_CLOCK"}
 
         if overlay_alpha > 0.02 and effective_widget:
+            if effective_widget.get("type") == "CAMERA" and "image" not in effective_widget and self.camera_image:
+                effective_widget = {**effective_widget, "image": self.camera_image}
             rem_ratio = max(0.0, (self.widget_until_ts - time.time()) / max(1.0, self.widget_duration_sec))
             WidgetsOverlayRenderer.draw_fullscreen_card(
                 painter,

@@ -98,7 +98,7 @@ class AudioTtsManager:
                 wf.writeframes(decoded.samples.tobytes())
             return wav_io.getvalue()
         except Exception as e:
-            self.signals.log_message.emit(f"⚠️ Aviso Edge Neural TTS: {e}")
+            self.signals.log_message.emit(f"[TTS] Aviso Edge Neural: {e}")
             return None
 
     def _synthesize_clause_wav(self, clause: str) -> bytes | None:
@@ -227,7 +227,7 @@ class AudioTtsManager:
                         self.signals.speech_playback_started.emit(text)
                         fallback_speaker.Speak(text)
                 except Exception as e:
-                    self.signals.log_message.emit(f"⚠️ Erro ao reproduzir voz: {e}")
+                    self.signals.log_message.emit(f"[TTS] Erro ao reproduzir voz: {e}")
                 finally:
                     self.is_playing = False
                     self.signals.audio_lipsync_frame.emit(0.0, 0.2)

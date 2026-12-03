@@ -381,6 +381,23 @@ class WidgetsOverlayRenderer:
             accent = QColor(34, 211, 238)
             title = "CONTROLE DO PC"
             badge = "OK"
+        elif wtype == "CAMERA":
+            cam_badge = str(active_widget.get("badge") or "AO VIVO").upper()
+            accent = QColor(239, 68, 68) if "SENTINELA" in cam_badge else QColor(56, 189, 248)
+            title = str(active_widget.get("label") or "CAMERA WI-FI").upper()[:18]
+            badge = cam_badge
+        elif wtype == "INTERCOM":
+            accent = QColor(56, 189, 248)
+            title = "RECADO LAN"
+            badge = str(active_widget.get("from") or "COLEGA").upper()[:14]
+        elif wtype == "MINIGAME":
+            accent = QColor(168, 85, 247)
+            title = str(active_widget.get("title") or "JOGO EM DUPLA").upper()[:18]
+            badge = "DUPLA"
+        elif wtype == "EYE_PASS":
+            accent = QColor(56, 189, 248)
+            title = "COREOGRAFIA LAN"
+            badge = "ONDA"
 
         # Container principal do Card (280x224 centralizado)
         card_rect = QRectF(8.0, 8.0, 280.0, 224.0)
@@ -402,6 +419,8 @@ class WidgetsOverlayRenderer:
             cls._draw_body_desk_clock(painter, weather_cache, alarms_cache)
         elif wtype == "ALARM_RING":
             cls._draw_body_alarm_ring(painter, active_widget, accent, pulse, anim_tick)
+        elif wtype == "CAMERA":
+            cls._draw_body_camera(painter, active_widget, accent)
         else:
             cls._draw_card_header(painter, wtype, title, badge, accent, active_widget, weather_cache)
             if wtype == "TASKS":
@@ -418,6 +437,12 @@ class WidgetsOverlayRenderer:
                 cls._draw_body_mood(painter, personality_state, active_widget)
             elif wtype == "PC_CONTROL":
                 cls._draw_body_pc_control(painter, active_widget, accent)
+            elif wtype == "INTERCOM":
+                cls._draw_body_intercom(painter, active_widget, accent)
+            elif wtype == "MINIGAME":
+                cls._draw_body_minigame(painter, active_widget, accent)
+            elif wtype == "EYE_PASS":
+                cls._draw_body_eye_pass(painter, active_widget, accent, anim_tick)
 
         # Barra fina de auto-dispensa na base (apenas para cards temporários)
         if not persistent:
@@ -804,3 +829,77 @@ class WidgetsOverlayRenderer:
         painter.setFont(QFont("Segoe UI", 8))
         painter.setPen(QColor(148, 163, 184))
         painter.drawText(QRectF(28.0, 152.0, 240.0, 44.0), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, detail)
+
+    @classmethod
+    def _draw_body_camera(cls, painter: QPainter, active_widget: dict, accent: QColor):
+        img = active_widget.get("image")
+        inner = QRectF(10.0, 10.0, 276.0, 220.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(inner, 14.0, 14.0)
+        painter.save()
+        painter.setClipPath(clip)
+        if img is not None and not img.isNull():
+            painter.drawImage(inner, img)
+        else:
+            painter.fillRect(inner, QColor(9, 15, 28))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            painter.setPen(QColor(148, 163, 184))
+            painter.drawText(inner, Qt.AlignCenter, "AGUARDANDO FRAME DA CAMERA...")
+
+        # Barra superior discreta
+        top_bar = QRectF(10.0, 10.0, 276.0, 24.0)
+        painter.fillRect(top_bar, QColor(6, 10, 18, 195))
+        painter.setFont(QFont("Segoe UI", 7, QFont.Bold))
+        painter.setPen(QColor(248, 250, 252))
+        painter.drawText(QRectF(18.0, 10.0, 175.0, 24.0), Qt.AlignLeft | Qt.AlignVCenter,
+                         cls._elide(painter, str(active_widget.get("label") or "Camera Wi-Fi"), 170.0))
+        painter.setPen(accent)
+        painter.drawText(QRectF(195.0, 10.0, 83.0, 24.0), Qt.AlignRight | Qt.AlignVCenter,
+                         str(active_widget.get("badge") or "AO VIVO").upper())
+
+        caption = str(active_widget.get("caption") or "").strip()
+        if caption:
+            bot_bar = QRectF(10.0, 196.0, 276.0, 34.0)
+            painter.fillRect(bot_bar, QColor(6, 10, 18, 205))
+            painter.setFont(QFont("Segoe UI", 7))
+            painter.setPen(QColor(226, 232, 240))
+            painter.drawText(QRectF(16.0, 198.0, 264.0, 30.0), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, caption)
+        painter.restore()
+
+    @classmethod
+    def _draw_body_intercom(cls, painter: QPainter, active_widget: dict, accent: QColor):
+        sender = str(active_widget.get("from") or "Ciborgue LAN")
+        msg = str(active_widget.get("message") or "")
+        painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        painter.setPen(accent)
+        painter.drawText(QRectF(24.0, 62.0, 248.0, 22.0), Qt.AlignLeft | Qt.AlignVCenter, f"De: {sender}")
+        painter.setFont(QFont("Segoe UI", 10))
+        painter.setPen(QColor(248, 250, 252))
+        painter.drawText(QRectF(24.0, 90.0, 248.0, 106.0), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, msg)
+
+    @classmethod
+    def _draw_body_minigame(cls, painter: QPainter, active_widget: dict, accent: QColor):
+        line1 = str(active_widget.get("line1") or "Sua jogada: Pedra")
+        line2 = str(active_widget.get("line2") or "Colega: Tesoura · Vitoria!")
+        painter.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        painter.setPen(QColor(248, 250, 252))
+        painter.drawText(QRectF(24.0, 82.0, 248.0, 32.0), Qt.AlignCenter, line1)
+        painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        painter.setPen(accent)
+        painter.drawText(QRectF(24.0, 126.0, 248.0, 44.0), Qt.AlignCenter | Qt.TextWordWrap, line2)
+
+    @classmethod
+    def _draw_body_eye_pass(cls, painter: QPainter, active_widget: dict, accent: QColor, anim_tick: float):
+        direction = int(active_widget.get("direction", 1) or 1)
+        phase = (anim_tick * 0.85) % 1.0
+        if direction < 0:
+            phase = 1.0 - phase
+        orb_x = 30.0 + phase * 236.0
+        orb_y = 128.0
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(accent.red(), accent.green(), accent.blue(), 60)))
+        painter.drawEllipse(QPointF(orb_x, orb_y), 32.0, 32.0)
+        painter.setBrush(QBrush(accent))
+        painter.drawEllipse(QPointF(orb_x, orb_y), 16.0, 16.0)
+        painter.restore()

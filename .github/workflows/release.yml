@@ -1,0 +1,99 @@
+name: Release App de Bancada
+
+on:
+  push:
+    tags:
+      - "bancada-v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da release do App de Bancada (ex: bancada-v1.0.0)"
+        required: true
+        default: "bancada-v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do codigo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Definir variaveis da release
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          ASSET_NAME="ciborgue-bancada-win64-${TAG}.zip"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset_name=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Gerar pacote portatil do App de Bancada e checksum SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET_NAME="${{ steps.meta.outputs.asset_name }}"
+          STAGE_DIR="dist/stage"
+
+          rm -rf dist
+          mkdir -p "$STAGE_DIR"
+
+          cp -R app "$STAGE_DIR/app"
+          find "$STAGE_DIR" -type d -name "__pycache__" -prune -exec rm -rf {} +
+          find "$STAGE_DIR" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
+
+          for f in ciborgue.py iniciar_ciborgue.bat requirements.txt README.md CHANGELOG.md .env.example; do
+            if [ -f "$f" ]; then
+              cp "$f" "$STAGE_DIR/"
+            fi
+          done
+
+          (cd "$STAGE_DIR" && zip -r "../${ASSET_NAME}" .)
+          rm -rf "$STAGE_DIR"
+
+          (cd dist && sha256sum "${ASSET_NAME}" > "${ASSET_NAME}.sha256")
+          SHA_HEX=$(awk '{print $1}' "dist/${ASSET_NAME}.sha256")
+          echo "sha256=${SHA_HEX}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## App de Bancada — Ciborgue (${TAG})"
+            echo ""
+            if [ -f CHANGELOG.md ]; then
+              cat CHANGELOG.md
+              echo ""
+            fi
+            echo "### Integridade (SHA-256)"
+            echo ""
+            echo "SHA-256: ${SHA_HEX}"
+            echo ""
+            echo "- Pacote portatil do App de Bancada: \`${ASSET_NAME}\`"
+            echo "- Checksum: \`${ASSET_NAME}.sha256\`"
+          } > dist/release_notes.md
+
+      - name: Publicar GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET_ZIP="dist/${{ steps.meta.outputs.asset_name }}"
+          ASSET_SHA="${ASSET_ZIP}.sha256"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_ZIP" "$ASSET_SHA" --clobber
+            gh release edit "$TAG" --title "Ciborgue Bancada ${TAG}" --notes-file dist/release_notes.md
+          else
+            gh release create "$TAG" "$ASSET_ZIP" "$ASSET_SHA" \
+              --title "Ciborgue Bancada ${TAG}" \
+              --notes-file dist/release_notes.md
+          fi

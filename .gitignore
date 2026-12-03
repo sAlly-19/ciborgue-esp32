@@ -70,3 +70,13 @@ ciborgue_memory_mirror.json
 .agents/
 .superpowers/
 .npmrc
+
+# Dados locais, logs e diagnosticos da bancada
+ciborgue_cameras.local.json
+logs/
+diagnostics/
+updates/
+
+# Rascunhos visuais e artefatos de design locais
+.impeccable/
+work/

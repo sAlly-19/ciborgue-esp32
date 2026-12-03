@@ -7,6 +7,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(ENV_PATH)
 
+APP_VERSION = "1.0.0"
+APP_BRAND = "Café - Sistemas & Softwares"
+
 # Palavras de ativação reconhecidas (incluindo variações fonéticas comuns do STT)
 WAKE_WORDS = [
     "ciborgue", "ciborg", "cyborg", "ciborgi", "ciborgui",
@@ -15,13 +18,13 @@ WAKE_WORDS = [
 
 # Vozes expressivas (Neural Ultra-Rápida PT-BR + Gemini 3.8 Flash TTS)
 GEMINI_VOICES = [
-    ("Edge-Antonio", "⚡ Antonio Neural (Ultra-Rápido ~0.8s - Sem Limite de Cota)"),
-    ("Edge-Francisca", "⚡ Francisca Neural (Ultra-Rápida ~0.8s - Sem Limite de Cota)"),
-    ("Puck", "🤖 Puck (Gemini 3.8 Studio - Carismático)"),
-    ("Kore", "✨ Kore (Gemini 3.8 Studio - Feminina Doce)"),
-    ("Fenrir", "🦾 Fenrir (Gemini 3.8 Studio - Estilo JARVIS)"),
-    ("Aoede", "🌟 Aoede (Gemini 3.8 Studio - Alegre & Calorosa)"),
-    ("Charon", "🧠 Charon (Gemini 3.8 Studio - Calma & Inteligente)")
+    ("Edge-Antonio", "Antonio Neural (Ultra-Rápido ~0.8s)"),
+    ("Edge-Francisca", "Francisca Neural (Ultra-Rápida ~0.8s)"),
+    ("Puck", "Puck (Gemini Studio - Carismático)"),
+    ("Kore", "Kore (Gemini Studio - Feminina Doce)"),
+    ("Fenrir", "Fenrir (Gemini Studio - Estilo JARVIS)"),
+    ("Aoede", "Aoede (Gemini Studio - Alegre & Calorosa)"),
+    ("Charon", "Charon (Gemini Studio - Calma & Inteligente)")
 ]
 
 # Estilos emocionais enviados nos metadados do Gemini 3.8 TTS

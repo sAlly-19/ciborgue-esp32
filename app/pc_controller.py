@@ -105,39 +105,39 @@ class PcController:
         try:
             if action == "media_play_pause":
                 self._tap_vk(VK_MEDIA_PLAY_PAUSE, 1)
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Play/Pause de mídia acionado.")
+                self.signals.log_message.emit("<b>[PC Control]</b> Play/Pause de mídia acionado.")
 
             elif action == "media_next":
                 self._tap_vk(VK_MEDIA_NEXT_TRACK, 1)
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Próxima faixa de mídia.")
+                self.signals.log_message.emit("<b>[PC Control]</b> Próxima faixa de mídia.")
 
             elif action == "media_prev":
                 self._tap_vk(VK_MEDIA_PREV_TRACK, 1)
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Faixa anterior de mídia.")
+                self.signals.log_message.emit("<b>[PC Control]</b> Faixa anterior de mídia.")
 
             elif action == "volume_up":
                 steps = 5
                 if param.isdigit():
                     steps = max(1, int(param) // 2)
                 self._tap_vk(VK_VOLUME_UP, steps)
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Volume aumentado (+{steps * 2}%).")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Volume aumentado (+{steps * 2}%).")
 
             elif action == "volume_down":
                 steps = 5
                 if param.isdigit():
                     steps = max(1, int(param) // 2)
                 self._tap_vk(VK_VOLUME_DOWN, steps)
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Volume reduzido (-{steps * 2}%).")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Volume reduzido (-{steps * 2}%).")
 
             elif action == "volume_mute":
                 self._tap_vk(VK_VOLUME_MUTE, 1)
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Mudo alternado no Windows.")
+                self.signals.log_message.emit("<b>[PC Control]</b> Mudo alternado no Windows.")
 
             elif action == "volume_set":
                 digits = "".join(ch for ch in param if ch.isdigit())
                 lvl = int(digits) if digits else 50
                 self._set_volume_approx(lvl)
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Volume do PC ajustado para ~{lvl}%.")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Volume do PC ajustado para ~{lvl}%.")
 
             elif action == "open_app":
                 app_key = param.lower()
@@ -163,42 +163,42 @@ class PcController:
                 }
                 cmd_str = app_map.get(app_key, f"start {param}")
                 subprocess.Popen(cmd_str, shell=True)
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Abrindo aplicativo: <b>{param}</b>")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo aplicativo: <b>{param}</b>")
 
             elif action == "open_url":
                 url = param if param.startswith("http") else f"https://{param}"
                 webbrowser.open(url)
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Abrindo URL: <b>{url}</b>")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo URL: <b>{url}</b>")
 
             elif action == "youtube_search":
                 q = urllib.parse.quote_plus(param or "musica lofi")
                 webbrowser.open(f"https://www.youtube.com/results?search_query={q}")
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Pesquisa no YouTube: <b>{param}</b>")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Pesquisa no YouTube: <b>{param}</b>")
 
             elif action == "google_search":
                 q = urllib.parse.quote_plus(param)
                 webbrowser.open(f"https://www.google.com/search?q={q}")
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Pesquisa no Google: <b>{param}</b>")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Pesquisa no Google: <b>{param}</b>")
 
             elif action == "lock_pc":
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Bloqueando a tela do Windows...")
+                self.signals.log_message.emit("<b>[PC Control]</b> Bloqueando a tela do Windows...")
                 ctypes.windll.user32.LockWorkStation()
 
             elif action == "sleep_pc":
-                self.signals.log_message.emit("💻 <b>[PC Control]</b> Suspendendo o Windows...")
+                self.signals.log_message.emit("<b>[PC Control]</b> Suspendendo o Windows...")
                 ctypes.windll.PowrProf.SetSuspendState(0, 1, 0)
 
             elif action == "shutdown_pc":
-                self.signals.log_message.emit("⚠️ <b>[PC Control]</b> Desligando o Windows em 10 segundos (use 'cancel_shutdown' para abortar)...")
+                self.signals.log_message.emit("<b>[PC Control]</b> Desligando o Windows em 10 segundos (use 'cancel_shutdown' para abortar)...")
                 subprocess.Popen(["shutdown", "/s", "/t", "10"], creationflags=creationflags)
 
             elif action == "restart_pc":
-                self.signals.log_message.emit("⚠️ <b>[PC Control]</b> Reiniciando o Windows em 10 segundos...")
+                self.signals.log_message.emit("<b>[PC Control]</b> Reiniciando o Windows em 10 segundos...")
                 subprocess.Popen(["shutdown", "/r", "/t", "10"], creationflags=creationflags)
 
             elif action == "cancel_shutdown":
                 subprocess.Popen(["shutdown", "/a"], creationflags=creationflags)
-                self.signals.log_message.emit("✅ <b>[PC Control]</b> Desligamento/reinicialização do Windows cancelado!")
+                self.signals.log_message.emit("<b>[PC Control]</b> Desligamento/reinicialização do Windows cancelado.")
 
             elif action == "kill_process":
                 proc_name = param if param.lower().endswith(".exe") else f"{param}.exe"
@@ -208,7 +208,7 @@ class PcController:
                     stderr=subprocess.DEVNULL,
                     creationflags=creationflags
                 )
-                self.signals.log_message.emit(f"💻 <b>[PC Control]</b> Encerrando processo: <b>{proc_name}</b>")
+                self.signals.log_message.emit(f"<b>[PC Control]</b> Encerrando processo: <b>{proc_name}</b>")
 
             elif action == "pc_status":
                 diag = self.get_pc_diagnostics()
@@ -218,7 +218,7 @@ class PcController:
                     f"({diag['ram_avail_gb']} GB livres de {diag['ram_total_gb']} GB), "
                     f"disco C com {diag['c_free_gb']} GB livres e disco D com {diag['d_free_gb']} GB livres{bat_txt}."
                 )
-                self.signals.log_message.emit(f"💻 <b>[PC Diagnóstico]</b> {summary}")
+                self.signals.log_message.emit(f"<b>[PC Diagnóstico]</b> {summary}")
                 self.signals.widget_triggered.emit({
                     "type": "PC_CONTROL",
                     "action": "Diagnóstico do PC",
@@ -227,4 +227,4 @@ class PcController:
                 self.signals.say_requested.emit(summary)
 
         except Exception as e:
-            self.signals.log_message.emit(f"⚠️ Erro ao executar ação no PC ({action}): {e}")
+            self.signals.log_message.emit(f"[PC Control] Erro ao executar ação ({action}): {e}")

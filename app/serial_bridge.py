@@ -40,16 +40,12 @@ def find_esp32_serial_port(preferred: str = "AUTO") -> str | None:
     return None
 
 
-def discover_esp32_wifi_ip(timeout: float = 1.2) -> str | None:
-    """
-    Descobre automaticamente o IP do ESP32-S3 na rede Wi-Fi via Broadcast UDP na porta 4210
-    (mesmo protocolo usado pelo App Android).
-    """
+def discover_all_esp32_wifi(timeout: float = 1.2) -> list[dict]:
+    """Descobre todos os Ciborgues ESP32-S3 ativos na sub-rede Wi-Fi via Broadcast UDP 4210."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.settimeout(timeout)
 
-    # Calcula broadcast da sub-rede local do PC + broadcast global
     targets = ["255.255.255.255"]
     try:
         local_ip = socket.gethostbyname(socket.gethostname())
@@ -59,19 +55,46 @@ def discover_esp32_wifi_ip(timeout: float = 1.2) -> str | None:
     except Exception:
         pass
 
-    found_ip = None
+    found: dict[str, dict] = {}
     for addr in targets:
         try:
             sock.sendto(b"CIBORGUE_DISCOVER", (addr, 4210))
-            data, sender = sock.recvfrom(1024)
-            txt = data.decode("utf-8", errors="ignore")
-            if "Ciborgue" in txt or "ip" in txt:
-                found_ip = sender[0]
-                break
         except Exception:
             continue
+
+    end_at = time.monotonic() + timeout
+    while time.monotonic() < end_at:
+        remaining = max(0.05, end_at - time.monotonic())
+        sock.settimeout(remaining)
+        try:
+            data, sender = sock.recvfrom(1024)
+            txt = data.decode("utf-8", errors="ignore").strip()
+            if "Ciborgue" in txt or "ip" in txt:
+                info = {"ip": sender[0], "port": 80, "device": "Ciborgue ESP32-S3"}
+                if txt.startswith("{"):
+                    try:
+                        parsed = json.loads(txt)
+                        if isinstance(parsed, dict):
+                            info.update(parsed)
+                            info["ip"] = parsed.get("ip") or sender[0]
+                    except Exception:
+                        pass
+                found[info["ip"]] = info
+        except socket.timeout:
+            break
+        except Exception:
+            break
     sock.close()
-    return found_ip
+    return list(found.values())
+
+
+def discover_esp32_wifi_ip(timeout: float = 1.2) -> str | None:
+    """
+    Descobre automaticamente o IP do ESP32-S3 na rede Wi-Fi via Broadcast UDP na porta 4210
+    (mesmo protocolo usado pelo App Android).
+    """
+    peers = discover_all_esp32_wifi(timeout=timeout)
+    return peers[0]["ip"] if peers else None
 
 
 class SerialBridgeManager:
@@ -151,11 +174,25 @@ class SerialBridgeManager:
                     self.ser.write((cmd + "\n").encode("utf-8"))
                     return
                 except Exception as e:
-                    self.signals.log_message.emit(f"⚠️ Erro ao enviar serial: {e}")
+                    self.signals.log_message.emit(f"[Serial] Erro ao enviar comando: {e}")
 
         # 2. Se conectado sem fio via Wi-Fi (ESP32 ligado na tomada/carregador)
         if self.wifi_ip:
             threading.Thread(target=self._send_wifi_cmd_async, args=(self.wifi_ip, cmd), daemon=True).start()
+
+    def post_api(self, path: str, payload: dict, target_ip: str | None = None, timeout: float = 4.0) -> dict | None:
+        """Envia requisicao POST JSON para o endpoint HTTP do ESP32 ativo ou alvo informado."""
+        ip = (target_ip or self.wifi_ip or "").strip()
+        if not ip:
+            return None
+        clean_path = path if path.startswith("/") else f"/{path}"
+        try:
+            r = self.http_session.post(f"http://{ip}{clean_path}", json=payload, timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+        except Exception as e:
+            self.signals.log_message.emit(f"[Wi-Fi] Falha em {clean_path} ({ip}): {e}")
+        return None
 
     def _send_wifi_cmd_async(self, ip: str, cmd: str):
         base_url = f"http://{ip}"
@@ -204,7 +241,7 @@ class SerialBridgeManager:
                     ):
                         self._sync_wifi_tasks_and_memories(ip)
         except Exception as e:
-            self.signals.log_message.emit(f"⚠️ Aviso Wi-Fi ({ip}): {e}")
+            self.signals.log_message.emit(f"[Wi-Fi] Aviso ({ip}): {e}")
 
     def provision_nvs(self, ssid: str, pw: str, key: str, city: str):
         if self.ser and self.ser.is_open:
@@ -310,7 +347,7 @@ class SerialBridgeManager:
         elif reply and reply != self.last_wifi_reply and speak_on_new_reply:
             # Se você falou com o Ciborgue pelo App Android, o PC também mostra e fala em sincronia!
             self.last_wifi_reply = reply
-            self.signals.log_message.emit(f"📱 <b>[Sincronia Wi-Fi / App Android]</b> Nova resposta detectada no ESP32!")
+            self.signals.log_message.emit("<b>[Sincronia Wi-Fi]</b> Nova resposta detectada no ESP32.")
             self.signals.say_requested.emit(reply)
 
     def _worker_loop(self):
@@ -335,7 +372,7 @@ class SerialBridgeManager:
                         self.ser = s
                         self.wifi_ip = None
                         self.signals.serial_status.emit(True, f"USB {usb_port}")
-                        self.signals.log_message.emit(f"🔌 Conectado ao ESP32-S3 via Cabo USB na porta <b>{usb_port}</b>.")
+                        self.signals.log_message.emit(f"[Serial] Conectado ao ESP32-S3 na porta <b>{usb_port}</b>.")
                         time.sleep(0.4)
                         self.send_cmd("PING")
 
@@ -380,8 +417,7 @@ class SerialBridgeManager:
                     self.last_wifi_reply = None
                     self.signals.serial_status.emit(True, f"Wi-Fi {found} (Sem Fio)")
                     self.signals.log_message.emit(
-                        f"📡 <b>ESP32-S3 encontrado na Rede Wi-Fi ({found})!</b> "
-                        f"Operando 100% sem fio (conectado na tomada/carregador + sincronizado com o App Android)."
+                        f"<b>[Wi-Fi] ESP32-S3 encontrado ({found}).</b> Operando sem fio e sincronizado."
                     )
                     # Destrava estado THINK caso o app Android tenha deixado em THINK
                     try:
@@ -496,6 +532,27 @@ class SerialBridgeManager:
                 pass
         elif line.startswith("EVT:PET="):
             self.signals.pet_triggered.emit()
+        elif line.startswith("EVT:INTERCOM="):
+            try:
+                idata = json.loads(line.split("=", 1)[1].strip())
+                if isinstance(idata, dict):
+                    self.signals.intercom_received.emit(idata)
+            except Exception:
+                pass
+        elif line.startswith("EVT:MESH="):
+            try:
+                mdata = json.loads(line.split("=", 1)[1].strip())
+                if isinstance(mdata, list):
+                    self.signals.mesh_peers_updated.emit(mdata)
+            except Exception:
+                pass
+        elif line.startswith("EVT:CAM_EVENT="):
+            try:
+                cdata = json.loads(line.split("=", 1)[1].strip())
+                if isinstance(cdata, dict):
+                    self.signals.camera_event_logged.emit(cdata)
+            except Exception:
+                pass
         elif line.startswith("EVT:LOG="):
             msg = line.split("=", 1)[1].strip()
             self.signals.log_message.emit(f"<span style='color:#94a3b8'>[ESP32] {msg}</span>")
@@ -514,9 +571,9 @@ class SerialBridgeManager:
                 "label": label or "Timer"
             })
             if rem_s > 0:
-                self.signals.log_message.emit(f"<span style='color:#fbbf24'>⏰ Timer agendado no ESP32: {rem_s}s ({label or 'Timer'})</span>")
+                self.signals.log_message.emit(f"<span style='color:#fbbf24'>[Timer] Agendado no ESP32: {rem_s}s ({label or 'Timer'})</span>")
             else:
-                self.signals.log_message.emit("<span style='color:#94a3b8'>⏰ Timer finalizado no ESP32.</span>")
+                self.signals.log_message.emit("<span style='color:#94a3b8'>[Timer] Finalizado no ESP32.</span>")
         else:
             raw_markers = (
                 "rst:",

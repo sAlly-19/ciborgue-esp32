@@ -26,3 +26,15 @@ class BridgeSignals(QObject):
     personality_updated = Signal(dict)
     desk_clock_changed = Signal(bool)
     timer_updated = Signal(dict)
+
+    # Multi-Ciborgue LAN, Cameras Wi-Fi e Toasts de interface
+    mesh_peers_updated = Signal(list)
+    intercom_received = Signal(dict)
+    camera_frame_ready = Signal(str, bytes)
+    camera_event_logged = Signal(dict)
+    toast_requested = Signal(str, str)  # (level, message)
+
+    # Auto Update do App de Bancada
+    update_check_finished = Signal(object)
+    update_progress = Signal(int, str)
+    update_apply_finished = Signal(bool, str, bool)

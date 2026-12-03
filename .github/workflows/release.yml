@@ -3,97 +3,170 @@ name: Release App de Bancada
 on:
   push:
     tags:
+      - "v*.*.*"
       - "bancada-v*.*.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag da release do App de Bancada (ex: bancada-v1.0.0)"
+        description: "Tag da release onde anexar/publicar (ex: v1.0.0)"
         required: true
-        default: "bancada-v1.0.0"
+        default: "v1.0.0"
 
 permissions:
   contents: write
 
 jobs:
-  publish-release:
-    runs-on: ubuntu-latest
+  build-and-release-windows:
+    runs-on: windows-latest
     steps:
       - name: Checkout do codigo
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.ref }}
 
-      - name: Definir variaveis da release
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias Python e PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Gerar icone Windows (.ico) a partir do asset oficial
+        shell: pwsh
+        run: |
+          python -c "from PIL import Image; img = Image.open('ciborgue-app/assets/icon.png').convert('RGBA'); img.save('packaging/ciborgue_bancada.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+
+      - name: Compilar executavel Windows com PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name CiborgueBancada `
+            --icon packaging/ciborgue_bancada.ico `
+            --collect-data speech_recognition `
+            --collect-binaries sounddevice `
+            --collect-data sounddevice `
+            --collect-all miniaudio `
+            --hidden-import win32crypt `
+            --hidden-import win32com `
+            --hidden-import win32com.client `
+            --hidden-import pythoncom `
+            --hidden-import pywintypes `
+            ciborgue.py
+
+          if (-not (Test-Path "dist\CiborgueBancada\CiborgueBancada.exe")) {
+            throw "Executavel dist\CiborgueBancada\CiborgueBancada.exe nao foi gerado."
+          }
+          $flacFiles = Get-ChildItem -Path "dist\CiborgueBancada" -Filter "flac-win32.exe" -Recurse -ErrorAction SilentlyContinue
+          if (-not $flacFiles) {
+            Write-Warning "flac-win32.exe nao encontrado dentro do bundle PyInstaller."
+          }
+
+      - name: Definir versao e tag alvo
         id: meta
-        shell: bash
+        shell: pwsh
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          ASSET_NAME="ciborgue-bancada-win64-${TAG}.zip"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "asset_name=${ASSET_NAME}" >> "$GITHUB_OUTPUT"
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if ($tag -match '(\d+\.\d+\.\d+)') {
+            $appVer = $Matches[1]
+          } else {
+            $appVer = "1.0.0"
+          }
+          $setupBase = "CiborgueBancada-Setup-$tag"
+          $zipName = "ciborgue-bancada-win64-$tag.zip"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "app_ver=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_base=$setupBase" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Gerar pacote portatil do App de Bancada e checksum SHA-256
-        shell: bash
+      - name: Compilar instalador Windows com Inno Setup
+        shell: pwsh
         run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          ASSET_NAME="${{ steps.meta.outputs.asset_name }}"
-          STAGE_DIR="dist/stage"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+          & $iscc "/DMyAppVersion=${{ steps.meta.outputs.app_ver }}" "/DMyOutputBase=${{ steps.meta.outputs.setup_base }}" "packaging\ciborgue_bancada.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao compilar instalador Inno Setup."
+          }
+          $setupExe = "dist\${{ steps.meta.outputs.setup_base }}.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Instalador $setupExe nao encontrado."
+          }
 
-          rm -rf dist
-          mkdir -p "$STAGE_DIR"
+      - name: Gerar pacote portatil (.zip) e checksums SHA-256
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $setupName = "${{ steps.meta.outputs.setup_base }}.exe"
+          $zipName = "${{ steps.meta.outputs.zip_name }}"
+          $stage = "dist\stage_zip"
 
-          cp -R app "$STAGE_DIR/app"
-          find "$STAGE_DIR" -type d -name "__pycache__" -prune -exec rm -rf {} +
-          find "$STAGE_DIR" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-          for f in ciborgue.py iniciar_ciborgue.bat requirements.txt README.md CHANGELOG.md .env.example; do
-            if [ -f "$f" ]; then
-              cp "$f" "$STAGE_DIR/"
-            fi
-          done
+          Copy-Item -Path "app" -Destination "$stage\app" -Recurse -Force
+          Get-ChildItem -Path $stage -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force
+          Get-ChildItem -Path $stage -Include "*.pyc","*.pyo" -File -Recurse | Remove-Item -Force
 
-          (cd "$STAGE_DIR" && zip -r "../${ASSET_NAME}" .)
-          rm -rf "$STAGE_DIR"
+          foreach ($f in @("ciborgue.py", "iniciar_ciborgue.bat", "requirements.txt", "README.md", "CHANGELOG.md", ".env.example")) {
+            if (Test-Path $f) {
+              Copy-Item -Path $f -Destination "$stage\$f" -Force
+            }
+          }
 
-          (cd dist && sha256sum "${ASSET_NAME}" > "${ASSET_NAME}.sha256")
-          SHA_HEX=$(awk '{print $1}' "dist/${ASSET_NAME}.sha256")
-          echo "sha256=${SHA_HEX}" >> "$GITHUB_OUTPUT"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\$zipName" -Force
+          Remove-Item $stage -Recurse -Force
 
-          {
-            echo "## App de Bancada — Ciborgue (${TAG})"
-            echo ""
-            if [ -f CHANGELOG.md ]; then
-              cat CHANGELOG.md
-              echo ""
-            fi
-            echo "### Integridade (SHA-256)"
-            echo ""
-            echo "SHA-256: ${SHA_HEX}"
-            echo ""
-            echo "- Pacote portatil do App de Bancada: \`${ASSET_NAME}\`"
-            echo "- Checksum: \`${ASSET_NAME}.sha256\`"
-          } > dist/release_notes.md
+          function Write-Sha256File([string]$FileName) {
+            $full = Join-Path "dist" $FileName
+            $hash = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToLower()
+            $line = "$hash  $FileName"
+            Set-Content -Path "$full.sha256" -Value $line -Encoding ascii
+            return $hash
+          }
 
-      - name: Publicar GitHub Release
+          $setupSha = Write-Sha256File $setupName
+          $zipSha = Write-Sha256File $zipName
+
+          $notes = @()
+          $notes += "## App de Bancada — Ciborgue ($tag)"
+          $notes += ""
+          if (Test-Path "CHANGELOG.md") {
+            $notes += (Get-Content -Path "CHANGELOG.md" -Raw -Encoding utf8)
+            $notes += ""
+          }
+          $notes += "### Integridade (SHA-256)"
+          $notes += ""
+          $notes += "$setupSha  $setupName"
+          $notes += "$zipSha  $zipName"
+          Set-Content -Path "dist\release_notes.md" -Value ($notes -join "`n") -Encoding utf8
+
+      - name: Publicar ou atualizar assets na GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          ASSET_ZIP="dist/${{ steps.meta.outputs.asset_name }}"
-          ASSET_SHA="${ASSET_ZIP}.sha256"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $setupExe = "dist\${{ steps.meta.outputs.setup_base }}.exe"
+          $setupSha = "$setupExe.sha256"
+          $zipPath = "dist\${{ steps.meta.outputs.zip_name }}"
+          $zipSha = "$zipPath.sha256"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET_ZIP" "$ASSET_SHA" --clobber
-            gh release edit "$TAG" --title "Ciborgue Bancada ${TAG}" --notes-file dist/release_notes.md
-          else
-            gh release create "$TAG" "$ASSET_ZIP" "$ASSET_SHA" \
-              --title "Ciborgue Bancada ${TAG}" \
-              --notes-file dist/release_notes.md
-          fi
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+
+          if ($exists) {
+            gh release upload $tag $setupExe $setupSha $zipPath $zipSha --clobber
+          } else {
+            gh release create $tag $setupExe $setupSha $zipPath $zipSha `
+              --title "Ciborgue Bancada $tag" `
+              --notes-file "dist\release_notes.md"
+          }

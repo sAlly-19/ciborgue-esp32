@@ -298,3 +298,55 @@ def test_prepare_zip_apply_script_preserves_protected_paths(tmp_path: Path):
     assert "BackupDir" in content
     assert "&&" not in content
     assert "||" not in content
+
+
+def test_frozen_prefers_exe_installer_while_source_prefers_zip(tmp_path: Path):
+    sha_exe = "1" * 64
+    sha_zip = "2" * 64
+    releases_payload = [
+        {
+            "draft": False,
+            "prerelease": False,
+            "tag_name": "v2.5.0",
+            "name": "Ciborgue v2.5.0",
+            "body": f"{sha_exe}  CiborgueBancada-Setup-v2.5.0.exe\n{sha_zip}  ciborgue-bancada-win64-v2.5.0.zip\n",
+            "html_url": "https://github.com/sAlly-19/ciborgue-esp32/releases/tag/v2.5.0",
+            "assets": [
+                {
+                    "name": "ciborgue-bancada-win64-v2.5.0.zip",
+                    "size": 1000,
+                    "browser_download_url": "https://github.com/sAlly-19/ciborgue-esp32/releases/download/v2.5.0/ciborgue-bancada-win64-v2.5.0.zip",
+                },
+                {
+                    "name": "CiborgueBancada-Setup-v2.5.0.exe",
+                    "size": 2000,
+                    "browser_download_url": "https://github.com/sAlly-19/ciborgue-esp32/releases/download/v2.5.0/CiborgueBancada-Setup-v2.5.0.exe",
+                },
+            ],
+        }
+    ]
+    sess = _FakeSession(lambda _u, _kw: _FakeResponse(200, json_data=releases_payload))
+
+    frozen_updater = WorkbenchUpdater(
+        project_root=tmp_path,
+        current_version="1.0.0",
+        session=sess,
+        settings=_memory_settings(tmp_path),
+        is_frozen=True,
+    )
+    res_frozen = frozen_updater.check_for_updates()
+    assert res_frozen.update_mode == "package_asset"
+    assert res_frozen.asset_name == "CiborgueBancada-Setup-v2.5.0.exe"
+    assert res_frozen.expected_sha256 == sha_exe
+
+    source_updater = WorkbenchUpdater(
+        project_root=tmp_path,
+        current_version="1.0.0",
+        session=sess,
+        settings=_memory_settings(tmp_path),
+        is_frozen=False,
+    )
+    res_source = source_updater.check_for_updates()
+    assert res_source.update_mode == "package_asset"
+    assert res_source.asset_name == "ciborgue-bancada-win64-v2.5.0.zip"
+    assert res_source.expected_sha256 == sha_zip

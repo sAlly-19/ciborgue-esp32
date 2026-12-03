@@ -457,14 +457,17 @@ class WorkbenchUpdater:
             )
 
         assets = best_release.get("assets") if isinstance(best_release.get("assets"), list) else []
+        preferred_ext = ".exe" if self.is_frozen else ".zip"
         win_asset = None
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
             aname = str(asset.get("name", "") or "").strip()
             if _is_windows_workbench_asset(aname):
-                # Prioriza pacote .zip sobre instalador .exe quando ambos estiverem presentes
-                if win_asset is None or (aname.lower().endswith(".zip") and not str(win_asset.get("name", "")).lower().endswith(".zip")):
+                if win_asset is None or (
+                    aname.lower().endswith(preferred_ext)
+                    and not str(win_asset.get("name", "")).lower().endswith(preferred_ext)
+                ):
                     win_asset = asset
 
         update_mode = "manual_only"

@@ -1,9 +1,14 @@
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Caminho raiz do projeto e carregamento do .env
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Caminho raiz do projeto (em modo compilado, persiste dados locais em %LOCALAPPDATA%\CiborgueBancada)
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CiborgueBancada"
+    PROJECT_ROOT.mkdir(parents=True, exist_ok=True)
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 load_dotenv(ENV_PATH)
 

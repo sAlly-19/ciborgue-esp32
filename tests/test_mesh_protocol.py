@@ -75,3 +75,26 @@ def test_mesh_dedup_virtual_peer_and_dialog_limits():
 
     ok2, _msg2 = mgr.start_dialog("clima novamente", "virtual-peer-01")
     assert ok2 is False
+
+
+def test_mesh_forwards_msg_id_to_esp_api():
+    forwarded = []
+    mgr = MeshNetworkManager(
+        local_id="bancada-pc",
+        mesh_key="",
+        on_send_esp_api=lambda path, body: forwarded.append((path, body)),
+    )
+
+    mgr.discover_peers()
+    mgr.send_emotion_pulse("HAPPY", "*")
+    mgr.send_intercom("Cafe pronto", "*")
+    mgr.send_squad_sync("pomo_start", {"focus": 25, "break": 5}, "*")
+    mgr.send_choreo("eye_pass", "*")
+    ok, _ = mgr.start_dialog("clima", "*")
+    assert ok is True
+
+    expected_actions = ["discover", "emotion", "intercom", "squad_sync", "choreo", "dialog"]
+    assert [body["action"] for _path, body in forwarded] == expected_actions
+    for path, body in forwarded:
+        assert path == "/api/mesh"
+        assert isinstance(body.get("msg_id"), str) and len(body["msg_id"]) > 0

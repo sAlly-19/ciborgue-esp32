@@ -93,7 +93,7 @@ export default function Advanced() {
           <Action title="Enviar comando" disabled={disabled || !cmd} onPress={submit} active />
           <Txt muted>O servidor retorna o status do robô. Detalhes de diagnóstico como AP_DEBUG aparecem na serial.</Txt>
           <Grid minCell={136} maxColumns={isWideExpanded ? 4 : 3} gap={gap}>
-            {[...fixedCommands, 'CMD:TFT_ROT=0', 'CMD:TFT_INV=1', 'CMD:TFT_BRI=255', 'RGB:0,80,255', 'EMOTION:HAPPY', 'STATE:IDLE'].map(
+            {[...fixedCommands, 'CMD:TFT_ROT=0', 'CMD:TFT_INV=1', 'CMD:TFT_BRI=255', 'RGB:0,80,255', 'EMOTION:HAPPY', 'STATE:IDLE'].filter((v, i, arr) => arr.indexOf(v) === i).map(
               value => (
                 <Action key={value} fill title={value} onPress={() => setText(value)} />
               ),

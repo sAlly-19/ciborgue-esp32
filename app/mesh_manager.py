@@ -296,7 +296,7 @@ class MeshNetworkManager:
     def discover_peers(self) -> list[dict[str, Any]]:
         pkt = self._new_packet("HELLO", "*", ip="", state="IDLE", emotion="NEUTRAL")
         self._send_udp(pkt, port=MESH_UDP_PORT)
-        self._forward_to_esp("discover", {})
+        self._forward_to_esp("discover", {"msg_id": pkt["msg_id"]})
         self.logger.info("mesh", "discover", "Varredura Multi-Ciborgue disparada na LAN")
         return self.get_peers()
 
@@ -304,7 +304,7 @@ class MeshNetworkManager:
         emo = (emotion or "HAPPY").strip().upper()
         pkt = self._new_packet("EMOTION_CHAIN", target_id, emotion=emo)
         self._send_udp(pkt)
-        self._forward_to_esp("emotion", {"target": target_id, "emotion": emo})
+        self._forward_to_esp("emotion", {"target": target_id, "emotion": emo, "msg_id": pkt["msg_id"]})
         if self._virtual_enabled and target_id in ("*", "virtual-peer-01"):
             with self._lock:
                 if "virtual-peer-01" in self._peers:
@@ -319,7 +319,7 @@ class MeshNetworkManager:
             return
         pkt = self._new_packet("INTERCOM", target_id, message=msg[:160])
         self._send_udp(pkt)
-        self._forward_to_esp("intercom", {"target": target_id, "message": msg[:160]})
+        self._forward_to_esp("intercom", {"target": target_id, "message": msg[:160], "msg_id": pkt["msg_id"]})
         if self._virtual_enabled and target_id in ("*", "virtual-peer-01"):
             self._emit_log(f"[No Virtual] Recado recebido na tela 296x240: '{msg[:160]}'")
         self.logger.info("mesh", "intercom", "Recado enviado na rede", meta={"target": target_id})
@@ -328,7 +328,7 @@ class MeshNetworkManager:
         payload = data or {}
         pkt = self._new_packet("SQUAD_SYNC", target_id, kind=kind, data=payload)
         self._send_udp(pkt)
-        self._forward_to_esp("squad_sync", {"target": target_id, "kind": kind, **payload})
+        self._forward_to_esp("squad_sync", {"target": target_id, "kind": kind, "msg_id": pkt["msg_id"], **payload})
         if self._virtual_enabled and target_id in ("*", "virtual-peer-01"):
             self._emit_log(f"[No Virtual] Rotina em Squad sincronizada: {kind}")
         self.logger.info("mesh", "squad_sync", f"Rotina sincronizada enviada: {kind}", meta={"target": target_id})
@@ -347,7 +347,10 @@ class MeshNetworkManager:
 
         pkt = self._new_packet("DIALOG_TURN", target_id, turn=1, max_turns=capped_turns, topic=clean_topic)
         self._send_udp(pkt)
-        self._forward_to_esp("dialog", {"target": target_id, "topic": clean_topic, "max_turns": capped_turns})
+        self._forward_to_esp(
+            "dialog",
+            {"target": target_id, "topic": clean_topic, "max_turns": capped_turns, "msg_id": pkt["msg_id"]},
+        )
         if self._virtual_enabled:
             self._emit_log(f"[No Virtual] Dialogo iniciado sobre '{clean_topic}' (limite {capped_turns} turnos).")
         self.logger.info("mesh", "start_dialog", "Dialogo Multi-Ciborgue iniciado", meta={"turns": capped_turns})
@@ -357,7 +360,7 @@ class MeshNetworkManager:
         clean_mode = (mode or "wave_rgb").strip().lower()
         pkt = self._new_packet("CHOREO", target_id, mode=clean_mode, delay_ms=180)
         self._send_udp(pkt)
-        self._forward_to_esp("choreo", {"target": target_id, "mode": clean_mode})
+        self._forward_to_esp("choreo", {"target": target_id, "mode": clean_mode, "msg_id": pkt["msg_id"]})
         if self._virtual_enabled:
             self._emit_log(f"[No Virtual] Coreografia/jogo executado: {clean_mode}.")
         self.logger.info("mesh", "choreo", f"Coreografia disparada: {clean_mode}", meta={"target": target_id})

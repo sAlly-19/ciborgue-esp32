@@ -285,6 +285,7 @@ export function AudioControls() {
   const volume = useRobot(s => s?.volume ?? 0);
   const mute = useRobot(s => s?.mute ?? false);
   const chirps = useRobot(s => s?.chirps ?? false);
+  const sfxPhysical = useRobot(s => s?.sfxPhysical);
   const availableSounds = useRobot(s => s?.capabilities?.sounds);
   const { items, confirmed } = catalog(sounds, availableSounds, legacySounds);
   const { isWideExpanded } = useResponsive();
@@ -306,6 +307,9 @@ export function AudioControls() {
 
   return (
     <>
+      {sfxPhysical === false && (
+        <Notice text="Áudio físico desativado neste firmware (ENABLE_PHYSICAL_AUDIO = 0)." />
+      )}
       <Txt>Volume · {draft ?? volume}%</Txt>
       <Range
         accessibilityLabel="Volume"

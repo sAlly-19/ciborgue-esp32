@@ -228,6 +228,100 @@ private:
             return true;
         }
 
+        // 9. Cameras Wi-Fi (Olho Magico, Sentinela e Ronda)
+        if (norm.indexOf("fechar camera") >= 0 || norm.indexOf("fechar visor") >= 0 ||
+            norm.indexOf("sair da camera") >= 0 || norm.indexOf("parar camera") >= 0) {
+            replyOut = tools.toolControlarCameras("fechar");
+            return true;
+        }
+        if (norm.indexOf("ativar sentinela") >= 0 || norm.indexOf("ligar sentinela") >= 0) {
+            replyOut = tools.toolControlarCameras("sentinela_on");
+            return true;
+        }
+        if (norm.indexOf("desativar sentinela") >= 0 || norm.indexOf("desligar sentinela") >= 0 ||
+            norm.indexOf("parar sentinela") >= 0) {
+            replyOut = tools.toolControlarCameras("sentinela_off");
+            return true;
+        }
+        if (norm.indexOf("ativar ronda") >= 0 || norm.indexOf("ligar ronda") >= 0) {
+            replyOut = tools.toolControlarCameras("ronda_on", "", extractFirstInt(norm, 10));
+            return true;
+        }
+        if (norm.indexOf("desativar ronda") >= 0 || norm.indexOf("desligar ronda") >= 0 ||
+            norm.indexOf("parar ronda") >= 0) {
+            replyOut = tools.toolControlarCameras("ronda_off");
+            return true;
+        }
+        if (norm.indexOf("listar camera") >= 0 || norm.indexOf("quais camera") >= 0) {
+            replyOut = tools.toolControlarCameras("listar");
+            return true;
+        }
+        if (norm.indexOf("mostre a camera") >= 0 || norm.indexOf("mostrar camera") >= 0 ||
+            norm.indexOf("mostre camera") >= 0 || norm.indexOf("abrir camera") >= 0 ||
+            norm.indexOf("ver camera") >= 0 || norm.indexOf("olho magico") >= 0) {
+            String camName = "";
+            int idx = norm.indexOf("camera");
+            if (idx >= 0 && (int)norm.length() > idx + 6) {
+                camName = norm.substring(idx + 6);
+                camName.trim();
+                const char* stopPrefixes[] = {"do ", "da ", "de ", "a ", "o "};
+                for (const char* p : stopPrefixes) {
+                    if (camName.startsWith(p)) {
+                        camName = camName.substring(strlen(p));
+                        camName.trim();
+                        break;
+                    }
+                }
+            }
+            replyOut = tools.toolControlarCameras("ver", camName);
+            return true;
+        }
+
+        // 10. Rede Multi-Ciborgue LAN
+        if (norm.indexOf("buscar ciborgue") >= 0 || norm.indexOf("procurar ciborgue") >= 0 ||
+            norm.indexOf("descobrir ciborgue") >= 0) {
+            replyOut = tools.toolRedeCiborgues("buscar");
+            return true;
+        }
+        if (norm.indexOf("onda rgb") >= 0) {
+            replyOut = tools.toolRedeCiborgues("onda_rgb");
+            return true;
+        }
+        if (norm.indexOf("pedra papel tesoura") >= 0) {
+            replyOut = tools.toolRedeCiborgues("jogo");
+            return true;
+        }
+        if (norm.indexOf("olhar entre telas") >= 0 || norm.indexOf("passar olhar") >= 0) {
+            replyOut = tools.toolRedeCiborgues("olhar");
+            return true;
+        }
+        if (norm.indexOf("mande recado") >= 0 || norm.indexOf("mandar recado") >= 0 ||
+            norm.indexOf("enviar recado") >= 0 || norm.indexOf("mande um recado") >= 0) {
+            String msg = "";
+            int idx = norm.indexOf("dizendo ");
+            if (idx >= 0) {
+                msg = norm.substring(idx + 8);
+            } else {
+                int rIdx = norm.indexOf("recado");
+                if (rIdx >= 0 && (int)norm.length() > rIdx + 6) {
+                    msg = norm.substring(rIdx + 6);
+                    msg.trim();
+                    if (msg.startsWith("para ") || msg.startsWith("pra ")) {
+                        int sp = msg.indexOf(' ');
+                        if (sp >= 0) msg = msg.substring(sp + 1);
+                        msg.trim();
+                        if (msg.startsWith("a ") || msg.startsWith("o ")) {
+                            msg = msg.substring(2);
+                        }
+                    }
+                }
+            }
+            msg.trim();
+            if (msg.length() == 0) msg = "Oi da bancada!";
+            replyOut = tools.toolRedeCiborgues("recado", "*", msg);
+            return true;
+        }
+
         return false;
     }
 

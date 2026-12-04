@@ -9,6 +9,16 @@ export function normalizeHost(input: string) {
   return `http://${host}`;
 }
 
+function errorMessageFromPayload(payload: unknown): string {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return '';
+  const data = payload as Record<string, unknown>;
+  for (const key of ['error', 'message'] as const) {
+    const val = data[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
 export async function request<T>(host: string, path: string, decode: Decoder<T>, body?: Body,
   options: { signal?: AbortSignal; timeout?: number } = {}) {
   const controller = new AbortController();
@@ -24,14 +34,29 @@ export async function request<T>(host: string, path: string, decode: Decoder<T>,
       redirect: 'error',
       signal: controller.signal,
     });
-    if (!response.ok) throw new ApiError(`O Ciborgue respondeu com HTTP ${response.status}.`);
+    if (!response.ok) {
+      let reason = '';
+      if (response.headers?.get?.('content-type')?.toLowerCase().includes('json')) {
+        try {
+          reason = errorMessageFromPayload(await response.json());
+        } catch {
+          reason = '';
+        }
+      }
+      throw new ApiError(reason || `O Ciborgue respondeu com HTTP ${response.status}.`);
+    }
     let data: unknown;
     try { data = await response.json(); }
     catch {
       if (controller.signal.aborted) throw new ApiError('O Ciborgue demorou para responder.');
       throw new ApiError('O endereço retornou JSON inválido.');
     }
-    if (!Array.isArray(data) && record(data).ok === false) throw new ApiError('O Ciborgue recusou a solicitação.');
+    if (!Array.isArray(data)) {
+      const rec = record(data);
+      if (rec.ok === false) {
+        throw new ApiError(errorMessageFromPayload(rec) || 'O Ciborgue recusou a solicitação.');
+      }
+    }
     return decode(data);
   } catch (error) {
     if (error instanceof ApiError) throw error;

@@ -22,6 +22,10 @@ private:
     bool    sfxMuted        = false;
     bool    sfxIdleEnabled  = true;
     bool    fastPathEnabled = true;
+    String  deviceId        = "";
+    String  deviceName      = "Ciborgue";
+    String  deviceRoom      = "LAN";
+    String  meshKey         = "";
 
     bool ntpConfigured          = false;
     bool portalActiveFlag       = false;
@@ -38,6 +42,12 @@ private:
 
 public:
     void begin() {
+        uint64_t mac = ESP.getEfuseMac();
+        uint32_t low24 = (uint32_t)((mac >> 24) ^ mac) & 0xFFFFFFUL;
+        char idBuf[16];
+        snprintf(idBuf, sizeof(idBuf), "esp-%06lx", (unsigned long)low24);
+        deviceId = String(idBuf);
+
         prefs.begin("ciborgue", false);
         wifiSsid        = prefs.getString("wifi_ssid", "");
         wifiPass        = prefs.getString("wifi_pass", "");
@@ -49,6 +59,14 @@ public:
         sfxMuted        = prefs.getBool("sfx_mute", false);
         sfxIdleEnabled  = prefs.getBool("sfx_idle", true);
         fastPathEnabled = prefs.getBool("fast_path", true);
+        deviceName      = prefs.getString("dev_name", "Ciborgue");
+        deviceRoom      = prefs.getString("dev_room", "LAN");
+        meshKey         = prefs.getString("mesh_key", "");
+        deviceName.trim();
+        deviceRoom.trim();
+        meshKey.trim();
+        if (deviceName.length() == 0) deviceName = "Ciborgue";
+        if (deviceRoom.length() == 0) deviceRoom = "LAN";
         prefs.end();
     }
 
@@ -126,6 +144,33 @@ public:
         prefs.end();
     }
 
+    void saveIdentity(const String& name, const String& room) {
+        String cleanName = name;
+        String cleanRoom = room;
+        cleanName.trim();
+        cleanRoom.trim();
+        if (cleanName.length() > 32) cleanName = cleanName.substring(0, 32);
+        if (cleanRoom.length() > 32) cleanRoom = cleanRoom.substring(0, 32);
+        if (cleanName.length() == 0) cleanName = "Ciborgue";
+        if (cleanRoom.length() == 0) cleanRoom = "LAN";
+        deviceName = cleanName;
+        deviceRoom = cleanRoom;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putString("dev_name", deviceName);
+        prefs.putString("dev_room", deviceRoom);
+        prefs.end();
+    }
+
+    void saveMeshKey(const String& key) {
+        String cleanKey = key;
+        cleanKey.trim();
+        if (cleanKey.length() > 64) cleanKey = cleanKey.substring(0, 64);
+        meshKey = cleanKey;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putString("mesh_key", meshKey);
+        prefs.end();
+    }
+
     String getWifiSsid() const      { return wifiSsid; }
     String getGeminiKey() const     { return geminiKey; }
     String getDefaultCity() const   { return defaultCity; }
@@ -133,6 +178,10 @@ public:
     bool isSfxMuted() const         { return sfxMuted; }
     bool isSfxIdleEnabled() const   { return sfxIdleEnabled; }
     bool isFastPathEnabled() const  { return fastPathEnabled; }
+    String getDeviceId() const      { return deviceId; }
+    String getDeviceName() const    { return deviceName; }
+    String getDeviceRoom() const    { return deviceRoom; }
+    String getMeshKey() const       { return meshKey; }
 
     bool hasWifiCredentials() const { return wifiSsid.length() > 0; }
     bool hasGeminiKey() const       { return geminiKey.length() > 10; }

@@ -41,6 +41,7 @@ export function status(value: unknown) {
       emotions: catalogIds(capabilities.emotions),
       sounds: catalogIds(capabilities.sounds),
       display: bool(capabilities.display), lipSync: bool(capabilities.lip_sync), memoryProposals: bool(capabilities.memory_proposals),
+      cameras: bool(capabilities.cameras), cameraUpsert: bool(capabilities.camera_upsert), mesh: bool(capabilities.mesh),
     },
     display: s.display == null ? null : readDisplay(s.display),
     configuredBrightness: Number.isInteger(s.tft_brightness) && num(s.tft_brightness) >= 0 && num(s.tft_brightness) <= 255
@@ -51,9 +52,16 @@ export function status(value: unknown) {
     heap: num(s.heap_kb, NaN), psram: num(s.psram_kb, NaN), uptime: num(s.uptime_s, NaN),
     rgb: [clamp(s.led_r, 0, 255), clamp(s.led_g, 0, 255), clamp(s.led_b, 0, 255)],
     timer: clamp(s.timer_rem_s, 0, 86400), timerTotal: clamp(s.timer_total_s, 0, 86400), timerLabel: str(s.timer_label),
-    pomo: bool(s.pomo_active), pomoRemaining: clamp(s.pomo_rem_s, 0, 10800), goal: str(s.pomo_goal),
+    pomo: bool(s.pomo_active), pomoPhase: str(s.pomo_phase, 'INACTIVE'),
+    pomoRemaining: clamp(s.pomo_rem_s, 0, 10800), pomoTotal: clamp(s.pomo_total_s, 0, 10800), goal: str(s.pomo_goal),
     network: str(s.net_mode, '—'), portal: bool(s.portal_active), apIp: str(s.ap_ip), clients: num(s.ap_clients),
-    volume: clamp(s.sfx_vol ?? 75, 0, 100), mute: bool(s.sfx_mute), chirps: bool(s.sfx_idle), fast: bool(s.fast_path),
+    volume: clamp(s.sfx_vol ?? 75, 0, 100), mute: bool(s.sfx_mute), chirps: bool(s.sfx_idle),
+    sfxPhysical: typeof s.sfx_physical === 'boolean' ? s.sfx_physical : null,
+    bleEnabled: typeof s.ble_enabled === 'boolean' ? s.ble_enabled : null,
+    fast: bool(s.fast_path),
+    deviceId: str(s.device_id), deviceName: str(s.device_name), deviceRoom: str(s.device_room),
+    meshPeers: clamp(s.mesh_peers, 0, 64),
+    camActive: bool(s.cam_active), camId: str(s.cam_id), camSentinel: bool(s.cam_sentinel), camPatrol: bool(s.cam_patrol),
     clock: bool(s.desk_clock), ringing: bool(s.alarm_ringing), alarmCount: num(s.alarms_count),
     affection: num(s.affection, NaN), energy: num(s.energy, NaN), mood: num(s.mood, NaN), moodLabel: str(s.mood_label, '—'),
   };
@@ -118,4 +126,97 @@ export function personality(value: unknown) {
   const p = record(value);
   return { affection: num(p.affection, NaN), energy: num(p.energy, NaN), mood: num(p.mood, NaN),
     label: str(p.label, '—'), pets: num(p.pet_count, NaN), chats: num(p.chat_count, NaN) };
+}
+
+export type CameraItem = { id: string; name: string; mode: string; sentinel: boolean; hasUrl: boolean };
+
+export function cameraStatus(value: unknown) {
+  ack(value);
+  const d = record(value);
+  const items = list(d.cameras ?? [], item => {
+    const c = record(item);
+    const id = str(c.id).trim();
+    if (!id) throw new ApiError('A lista de câmeras contém um item inválido.');
+    return {
+      id,
+      name: str(c.name, id),
+      mode: str(c.mode, 'BRIDGE'),
+      sentinel: bool(c.sentinel),
+      hasUrl: bool(c.has_url),
+    } satisfies CameraItem;
+  });
+  return {
+    viewing: bool(d.viewing),
+    activeId: str(d.active_id),
+    activeName: str(d.active_name),
+    activeBadge: str(d.active_badge, 'AO VIVO'),
+    sentinelEnabled: bool(d.sentinel_enabled),
+    patrolEnabled: bool(d.patrol_enabled),
+    patrolIntervalS: clamp(d.patrol_interval_s ?? 10, 5, 120),
+    count: clamp(d.count ?? items.length, 0, 16),
+    cameras: items,
+  };
+}
+export type CameraStatus = ReturnType<typeof cameraStatus>;
+
+export type MeshPeer = { id: string; name: string; room: string; ip: string; state: string; emotion: string; rssi: number };
+
+function meshPeersList(value: unknown): MeshPeer[] {
+  return list(value, item => {
+    const p = record(item);
+    const id = str(p.id).trim();
+    if (!id) throw new ApiError('A lista da rede contém um colega inválido.');
+    return {
+      id,
+      name: str(p.name, id),
+      room: str(p.room, 'LAN'),
+      ip: str(p.ip),
+      state: str(p.state, 'IDLE'),
+      emotion: str(p.emotion, 'NEUTRAL'),
+      rssi: num(p.rssi, NaN),
+    };
+  });
+}
+
+export function meshState(value: unknown) {
+  ack(value);
+  const d = record(value);
+  return {
+    deviceId: str(d.device_id),
+    deviceName: str(d.device_name),
+    deviceRoom: str(d.device_room),
+    peers: meshPeersList(d.peers ?? []),
+  };
+}
+export type MeshState = ReturnType<typeof meshState>;
+
+export function meshActionResult(value: unknown) {
+  const message = ack(value);
+  return { message, peers: meshPeersList(record(value).peers ?? []) };
+}
+
+export function httpUrl(value: string, label = 'URL') {
+  const trimmed = value.trim();
+  if (!/^https?:\/\/\S+$/i.test(trimmed)) {
+    throw new ApiError(`${label} deve começar com http:// ou https://.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ApiError(`${label} não é um endereço HTTP válido.`);
+  }
+  if (!parsed.hostname) throw new ApiError(`${label} precisa informar um host válido.`);
+  return trimmed;
+}
+
+export function cameraSlugId(name: string) {
+  const ascii = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return `mob-${ascii || 'cam'}`;
 }

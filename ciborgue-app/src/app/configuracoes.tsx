@@ -38,6 +38,9 @@ export default function Settings() {
   const [ssid, setSsid] = useState('');
   const [password, setPassword] = useState('');
   const [key, setKey] = useState('');
+  const [deviceName, setDeviceName] = useState<string>();
+  const [deviceRoom, setDeviceRoom] = useState<string>();
+  const [meshKey, setMeshKey] = useState('');
 
   function test(input: string) {
     void a.run(async () => {
@@ -216,7 +219,106 @@ export default function Settings() {
 
         <Card title="Bluetooth" style={{ display: showNet ? 'flex' : 'none' }}>
           <Txt muted>Ajuste brilho e áudio diretamente pelo celular.</Txt>
+          <Toggle
+            label="Bluetooth no robô"
+            value={s?.bleEnabled ?? false}
+            disabled={disabled || s?.bleEnabled === null}
+            onChange={enabled => {
+              if (enabled) {
+                void a.run(() => send('command', { cmd: 'CMD:BLE=1' }), 'Bluetooth ativado no robô.');
+                return;
+              }
+              confirm(
+                'Desativar Bluetooth',
+                'A interface BLE será desligada até você reativar aqui ou pela porta serial.',
+                () => void a.run(() => send('command', { cmd: 'CMD:BLE=0' }), 'Bluetooth desativado no robô.'),
+              );
+            }}
+          />
           <Action title="Abrir Bluetooth" icon="bluetooth-outline" onPress={() => router.navigate('/bluetooth')} />
+        </Card>
+
+        <Card title="Rede Multi-Ciborgue" style={{ display: showNet ? 'flex' : 'none' }}>
+          <Field
+            label="Nome do Ciborgue"
+            value={deviceName ?? s?.deviceName ?? ''}
+            onChangeText={setDeviceName}
+            maxLength={32}
+          />
+          <Field
+            label="Cômodo / Local"
+            value={deviceRoom ?? s?.deviceRoom ?? ''}
+            onChangeText={setDeviceRoom}
+            maxLength={24}
+          />
+          <Action
+            title="Salvar identidade"
+            disabled={disabled || !(deviceName ?? s?.deviceName ?? '').trim()}
+            onPress={() =>
+              void a.run(async () => {
+                const cleanName = (deviceName ?? s?.deviceName ?? '').replace(/[|\r\n]/g, ' ').trim();
+                const cleanRoom = (deviceRoom ?? s?.deviceRoom ?? '').replace(/[|\r\n]/g, ' ').trim() || 'LAN';
+                if (!cleanName) throw new ApiError('Informe um nome válido para o Ciborgue.');
+                if (s?.capabilities?.mesh) {
+                  await send('config', { device_name: cleanName, device_room: cleanRoom });
+                } else {
+                  await send('command', { cmd: `CMD:IDENTITY=${cleanName}|${cleanRoom}` });
+                }
+                setDeviceName(undefined);
+                setDeviceRoom(undefined);
+              }, 'Identidade LAN salva no robô.')
+            }
+          />
+          <Txt muted>
+            A chave de grupo LAN é enviada por HTTP na rede local para autenticar pacotes UDP Multi-Ciborgue.
+          </Txt>
+          <Field
+            label="Chave de grupo LAN (HMAC)"
+            value={meshKey}
+            onChangeText={setMeshKey}
+            autoCapitalize="none"
+            secureTextEntry
+            autoComplete="off"
+            placeholder="Deixe vazio para usar chave padrão"
+          />
+          <Grid minCell={130} maxColumns={2} gap={8}>
+            <Action
+              fill
+              title="Salvar chave LAN"
+              disabled={disabled || !meshKey.trim()}
+              onPress={() => {
+                const value = meshKey.replace(/[\r\n]/g, '').trim();
+                confirm('Salvar chave LAN', 'Atualizar a chave de grupo Multi-Ciborgue neste robô?', () =>
+                  void a.run(async () => {
+                    if (s?.capabilities?.mesh) {
+                      await send('config', { mesh_key: value });
+                    } else {
+                      await send('command', { cmd: `CMD:MESH_KEY=${value}` });
+                    }
+                    setMeshKey('');
+                  }, 'Chave de grupo LAN atualizada.'),
+                );
+              }}
+            />
+            <Action
+              fill
+              title="Limpar chave"
+              disabled={disabled}
+              onPress={() =>
+                confirm('Limpar chave LAN', 'Restaurar a chave padrão de grupo LAN neste robô?', () =>
+                  void a.run(async () => {
+                    if (s?.capabilities?.mesh) {
+                      await send('config', { mesh_key: '' });
+                    } else {
+                      await send('command', { cmd: 'CMD:MESH_KEY=' });
+                    }
+                    setMeshKey('');
+                  }, 'Chave de grupo LAN limpa.'),
+                )
+              }
+            />
+          </Grid>
+          <Action title="Abrir Multi-Ciborgue" icon="git-network-outline" onPress={() => router.navigate('/rede')} />
         </Card>
 
         {theme && (

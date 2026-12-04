@@ -16,6 +16,8 @@
 #include "captive_portal.h"
 #include "power_manager.h"
 #include "ble_settings.h"
+#include "camera_manager.h"
+#include "mesh_manager.h"
 #include "tools_controller.h"
 #include "offline_engine.h"
 #include "gemini_brain.h"
@@ -42,10 +44,12 @@ PomodoroManager      pomodoroManager(ledController, displayHal, sfxSynth, person
 TouchHeadSensor      touchSensor(ledController, displayHal, sfxSynth, personalityManager, currentState, currentEmotion);
 CaptivePortalManager captivePortal(nvsConfig, displayHal, sfxSynth);
 PowerManager         powerManager(nvsConfig, ledController, displayHal, sfxSynth, touchSensor, pomodoroManager, captivePortal, personalityManager, alarmManager);
-ToolsController      toolsController(ledController, displayHal, nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, personalityManager, alarmManager, currentEmotion, activeTimer);
+CameraManager        cameraManager(nvsConfig, displayHal, sfxSynth);
+MeshManager          meshManager(nvsConfig, ledController, displayHal, pomodoroManager, alarmManager, sfxSynth, currentState, currentEmotion);
+ToolsController      toolsController(ledController, displayHal, nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, personalityManager, alarmManager, cameraManager, meshManager, currentEmotion, activeTimer);
 OfflineCommandEngine offlineEngine(nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, toolsController);
 GeminiBrain          geminiBrain(nvsConfig, memoryManager, toolsController, offlineEngine, sfxSynth, personalityManager);
-WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, currentState, currentEmotion, activeTimer);
+WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, cameraManager, meshManager, currentState, currentEmotion, activeTimer);
 
 // Buffer Serial assíncrono não-bloqueante
 static char serialBuffer[1024];
@@ -146,6 +150,10 @@ bool handlePriorityTapAction() {
         setDeskClockMode(false);
         return true;
     }
+    if (cameraManager.isViewing()) {
+        cameraManager.stopView(true);
+        return true;
+    }
     if (displayHal.hasActiveCard()) {
         displayHal.dismissOverlay();
         Serial.println("EVT:WIDGET={\"type\":\"NONE\"}");
@@ -206,7 +214,9 @@ void sendTelemetryPacket() {
     }
 
     doc["pomo_active"]   = pomodoroManager.isActive();
+    doc["pomo_phase"]    = (pomodoroManager.getPhase() == POMO_FOCUS) ? "FOCUS" : ((pomodoroManager.getPhase() == POMO_BREAK) ? "BREAK" : "INACTIVE");
     doc["pomo_rem_s"]    = pomodoroManager.getRemainingSec();
+    doc["pomo_total_s"]  = pomodoroManager.getTotalPhaseSec();
     doc["pomo_goal"]     = pomodoroManager.getGoal();
 
     doc["net_mode"]      = netModeToString(nvsConfig.getNetMode());
@@ -222,6 +232,14 @@ void sendTelemetryPacket() {
     doc["tft_brightness"] = nvsConfig.getTftBrightness();
     doc["ble_enabled"] = nvsConfig.isBleEnabled();
     doc["ble_connected"] = bleSettings.isConnected();
+    doc["device_id"]     = nvsConfig.getDeviceId();
+    doc["device_name"]   = nvsConfig.getDeviceName();
+    doc["device_room"]   = nvsConfig.getDeviceRoom();
+    doc["mesh_peers"]    = meshManager.getPeerCount();
+    doc["cam_active"]    = cameraManager.isViewing();
+    doc["cam_id"]        = cameraManager.getActiveCameraId();
+    doc["cam_sentinel"]  = cameraManager.isSentinelEnabled();
+    doc["cam_patrol"]    = cameraManager.isPatrolEnabled();
 
     doc["desk_clock"]    = displayHal.isDeskClockActive();
     doc["alarm_ringing"] = alarmManager.isRinging();
@@ -270,6 +288,7 @@ void processSerialCommand(String cmd) {
         pomodoroManager.emitStatusPacket(false);
         alarmManager.emitAlarmsPacket();
         personalityManager.emitPersonalityPacket();
+        meshManager.emitPeersPacket();
         return;
     }
 
@@ -279,6 +298,7 @@ void processSerialCommand(String cmd) {
         pomodoroManager.emitStatusPacket(false);
         alarmManager.emitAlarmsPacket();
         personalityManager.emitPersonalityPacket();
+        meshManager.emitPeersPacket();
         return;
     }
 
@@ -631,6 +651,59 @@ void processSerialCommand(String cmd) {
         }
         return;
     }
+    if (cmd == "CMD:TASKS_CARD") {
+        toolsController.syncTasksToDisplay();
+        displayHal.showTasksWidget();
+        Serial.println("EVT:WIDGET={\"type\":\"TASKS\"}");
+        return;
+    }
+    if (cmd.startsWith("CMD:IDENTITY=")) {
+        String payload = cmd.substring(13);
+        int sep = payload.indexOf('|');
+        String name = (sep != -1) ? payload.substring(0, sep) : payload;
+        String room = (sep != -1) ? payload.substring(sep + 1) : "LAN";
+        nvsConfig.saveIdentity(name, room);
+        meshManager.broadcastHello();
+        sendTelemetryPacket();
+        Serial.printf("EVT:LOG=[Mesh] Identidade salva: %s (%s)\n",
+                      nvsConfig.getDeviceName().c_str(), nvsConfig.getDeviceRoom().c_str());
+        return;
+    }
+    if (cmd.startsWith("CMD:MESH_KEY=")) {
+        nvsConfig.saveMeshKey(cmd.substring(13));
+        Serial.println("EVT:LOG=[Mesh] Chave de grupo LAN atualizada na Flash NVS.");
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:CAM_SENTINEL=")) {
+        bool en = cmd.substring(17).toInt() != 0;
+        cameraManager.setSentinelEnabled(en);
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:CAM_PATROL=")) {
+        String payload = cmd.substring(15);
+        int sep = payload.indexOf('|');
+        bool en = ((sep != -1) ? payload.substring(0, sep) : payload).toInt() != 0;
+        int intervalS = (sep != -1) ? payload.substring(sep + 1).toInt() : 10;
+        cameraManager.setPatrolConfig(en, intervalS);
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:CAM_VIEW=")) {
+        String camIdOrName = cmd.substring(13);
+        camIdOrName.trim();
+        if (!cameraManager.startViewByIdOrName(camIdOrName, "AO VIVO", "", CAM_VIEW_DEFAULT_TIMEOUT_MS)) {
+            Serial.println("EVT:LOG=[Camera] Camera nao encontrada para exibicao.");
+        }
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd == "CMD:CAM_STOP") {
+        cameraManager.stopView(true);
+        sendTelemetryPacket();
+        return;
+    }
 
     // 10. Controle de Estado
     if (cmd.startsWith("STATE:") || cmd.startsWith("CMD:STATE=")) {
@@ -726,6 +799,7 @@ void setup() {
     personalityManager.begin();
     alarmManager.begin();
     powerManager.begin();
+    cameraManager.begin();
 
     sfxSynth.play(SFX_BOOT);
 
@@ -746,6 +820,11 @@ void setup() {
         captivePortal.startPortal(false);
     }
 
+    meshManager.setDialogResponder([](const String& peer, const String& topic, const String& prev, int turn, int maxT) {
+        return geminiBrain.askShortDialog(peer, topic, prev, turn, maxT);
+    });
+    meshManager.begin();
+
     if (!captivePortal.isActive()) {
         setRobotState(STATE_IDLE);
     }
@@ -755,6 +834,7 @@ void setup() {
     memoryManager.emitAllSyncPackets();
     alarmManager.emitAlarmsPacket();
     personalityManager.emitPersonalityPacket();
+    meshManager.emitPeersPacket();
 }
 
 void loop() {
@@ -812,6 +892,8 @@ void loop() {
     powerManager.update(currentState, activeTimer);
     personalityManager.update(powerManager.getStage(), captivePortal.isActive() || alarmManager.isRinging() || displayHal.hasActiveCard() || displayHal.isDeskClockActive());
     captivePortal.update();
+    cameraManager.update();
+    meshManager.update();
 
     // 4. Manutenção Wi-Fi resiliente (backoff exponencial), servidor HTTP/UDP e chirps ociosos
     nvsConfig.loopMaintainWifi();
@@ -824,6 +906,7 @@ void loop() {
                 displayHal.setNetBadge("");
             }
             wifiApiServer.ensureStaServicesStarted();
+            meshManager.broadcastHello();
             sfxSynth.play(SFX_ONLINE);
         } else {
             Serial.println("EVT:NET=OFFLINE");

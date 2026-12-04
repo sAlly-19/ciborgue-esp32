@@ -72,7 +72,7 @@ function Navigation() {
             }}
           />
         ))}
-        {['expressoes', 'leds', 'memoria', 'avancado', 'bluetooth'].map(name => (
+        {['expressoes', 'leds', 'cameras', 'rede', 'memoria', 'avancado', 'bluetooth'].map(name => (
           <Tabs.Screen key={name} name={name} options={{ href: null }} />
         ))}
       </Tabs>

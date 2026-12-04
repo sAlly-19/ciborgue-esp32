@@ -3,16 +3,16 @@ import * as Haptics from 'expo-haptics';
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { AccessibilityInfo, Animated, Pressable, StyleSheet, View } from 'react-native';
-import { personality } from '../api/protocol';
+import { cameraStatus, personality } from '../api/protocol';
 import { Countdown } from '../components/countdown';
 import { AudioControls, ExpressionControls, LedControls } from '../components/robot-controls';
 import { Sheet } from '../components/sheet';
 import { SystemPanel, powerStages } from '../components/system-panel';
 import { Action, Card, Choices, Grid, Notice, Screen, Toggle, Txt, useAction, useDisabled, usePalette, type IconName } from '../components/ui';
-import { emotions, states } from '../constants/robot';
+import { emotions, pomoPhases, states } from '../constants/robot';
 import { useResource } from '../hooks/use-resource';
 import { useResponsive } from '../hooks/use-responsive';
-import { send, useConnectionValue, useTelemetry } from '../stores/robot';
+import { mutate, send, useConnectionValue, useTelemetry } from '../stores/robot';
 import { label, metric, rgb } from '../utils/format';
 
 type Panel = 'Expressões' | 'LED' | 'Áudio' | 'Sistema';
@@ -84,6 +84,18 @@ export default function Dashboard() {
           selected={useSplitView && activeSplitPanel === 'Áudio'}
           onPress={() => setPanel('Áudio')}
         />
+        <Shortcut
+          icon="videocam-outline"
+          title="Câmeras"
+          detail={s ? (s.camActive ? 'Visor ativo' : s.camPatrol ? 'Ronda ativa' : 'Olho Mágico') : 'Olho Mágico'}
+          onPress={() => router.navigate('/cameras')}
+        />
+        <Shortcut
+          icon="git-network-outline"
+          title="Multi-Ciborgue"
+          detail={s ? `${s.meshPeers ?? 0} colega(s) LAN` : 'Rede LAN'}
+          onPress={() => router.navigate('/rede')}
+        />
       </Grid>
 
       <Notice text={a.notice} failed={a.failed} />
@@ -106,7 +118,7 @@ export default function Dashboard() {
         </View>
       </Card>
 
-      {snapshot && s && (!!s.timerTotal || s.pomo || s.ringing || !!snapshot.timerFinished) && (
+      {snapshot && s && (!!s.timerTotal || s.pomo || s.ringing || !!snapshot.timerFinished || s.camActive) && (
         <Card title="Atividade atual">
           {!!s.timerTotal && (
             <>
@@ -116,8 +128,28 @@ export default function Dashboard() {
           )}
           {s.pomo && (
             <>
-              <Txt>{s.goal || 'Pomodoro'}</Txt>
+              <Txt>
+                {s.pomoPhase === 'FOCUS' || s.pomoPhase === 'BREAK'
+                  ? `${label(pomoPhases, s.pomoPhase)} · ${s.goal || 'Pomodoro'}`
+                  : s.goal || 'Pomodoro'}
+              </Txt>
               <Countdown seconds={s.pomoRemaining} receivedAt={snapshot.receivedAt} />
+            </>
+          )}
+          {s.camActive && (
+            <>
+              <Txt>Câmera no visor · {s.camId || 'Ativa'}</Txt>
+              <Grid minCell={125} maxColumns={2} gap={8}>
+                <Action fill title="Abrir Câmeras" onPress={() => router.navigate('/cameras')} />
+                <Action
+                  fill
+                  title="Parar câmera"
+                  disabled={disabled}
+                  onPress={() =>
+                    void a.run(() => mutate('cameras', { action: 'stop' }, cameraStatus), 'Visor da câmera fechado.')
+                  }
+                />
+              </Grid>
             </>
           )}
           {s.ringing && <Txt>Despertador tocando</Txt>}

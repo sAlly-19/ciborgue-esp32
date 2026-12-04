@@ -102,4 +102,23 @@
 #define PET_AUTONOMOUS_MIN_MS        180000UL                // 3 min entre micro-reações autônomas
 #define PET_AUTONOMOUS_MAX_MS        360000UL                // 6 min máximo
 
+// ============================================================================
+// 6. REDE MULTI-CIBORGUE LAN (UDP 4211 + HMAC) E CAMERAS WI-FI (OLHO MAGICO)
+// ============================================================================
+#define MESH_UDP_PORT                4211
+#define MESH_PEER_TTL_MS             35000UL
+#define MESH_HELLO_INTERVAL_MS       15000UL
+#define MESH_MAX_PEERS               8
+#define MESH_MAX_DIALOG_TURNS        4
+#define MESH_DIALOG_COOLDOWN_MS      60000UL
+
+#define CAM_MAX_PROFILES             4
+#define CAM_VIEW_DEFAULT_TIMEOUT_MS  30000UL
+#define CAM_ALERT_TIMEOUT_MS         15000UL
+#define CAM_FRAME_INTERVAL_MS        1000UL
+#define CAM_MAX_JPEG_BYTES           (64U * 1024U)
+#define CAM_HTTP_CONNECT_TIMEOUT_MS  3000
+#define CAM_HTTP_READ_TIMEOUT_MS     6000
+#define CAM_ERROR_BACKOFF_MS         2500UL
+
 #endif // CIBORGUE_CONFIG_H

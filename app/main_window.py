@@ -70,7 +70,9 @@ class CiborgueWorkbenchWindow(QMainWindow):
             on_peers_changed=lambda peers: self.signals.mesh_peers_updated.emit(peers),
             on_intercom=lambda payload: self.signals.intercom_received.emit(payload),
             on_event_log=lambda txt: self.signals.log_message.emit(f"<b>[Rede]</b> {txt}"),
-            on_send_esp_api=lambda path, body: self.serial_bridge.post_api(path, body),
+            on_send_esp_api=lambda path, body: threading.Thread(
+                target=self.serial_bridge.post_api, args=(path, body), daemon=True
+            ).start(),
         )
 
         self.camera_bridge = CameraBridgeService(
@@ -230,7 +232,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
             on_emotion_selected=self.apply_selected_emotion,
             on_led_selected=lambda v: self.serial_bridge.send_cmd(f"CMD:COLOR={v}"),
             on_toggle_desk_clock=self.toggle_desk_clock,
-            on_show_tasks=lambda: self.face_canvas.show_holographic_widget({"type": "TASKS"}),
+            on_show_tasks=self.on_show_tasks_card,
             on_show_mood=self.on_show_mood_card,
             on_pet=lambda: self.serial_bridge.send_cmd("CMD:PET"),
             on_brightness_apply=lambda lvl: self.serial_bridge.send_cmd(f"CMD:TFT_BRI={lvl}"),
@@ -290,6 +292,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
             on_analyze_vision=self.on_analyze_camera_vision,
             on_toggle_sentinel=self.on_toggle_sentinel,
             on_toggle_patrol=self.on_toggle_patrol,
+            on_add_local_source=self.on_add_local_camera_source,
             parent=self,
         )
         self.system_page = SystemPage(
@@ -414,6 +417,10 @@ class CiborgueWorkbenchWindow(QMainWindow):
         nxt = not self.face_canvas.desk_clock_active
         self.serial_bridge.send_cmd(f"CMD:DESK_CLOCK={'1' if nxt else '0'}")
         self.on_desk_clock_changed(nxt)
+
+    def on_show_tasks_card(self):
+        self.serial_bridge.send_cmd("CMD:TASKS_CARD")
+        self.face_canvas.show_holographic_widget({"type": "TASKS"})
 
     def on_show_mood_card(self):
         self.serial_bridge.send_cmd("CMD:MOOD_CARD")
@@ -671,16 +678,35 @@ class CiborgueWorkbenchWindow(QMainWindow):
             daemon=True,
         ).start()
 
+    def on_add_local_camera_source(self):
+        cam, desc = self.camera_bridge.add_local_test_or_webcam()
+        self.cameras_page.set_cameras(self.camera_bridge.list_cameras())
+        self.cameras_page.select_camera_by_id(cam["id"])
+        self.system_page.set_bridge_info(self.camera_bridge.port, len(self.camera_bridge.list_cameras()))
+        self._sync_cameras_to_esp()
+        self.cameras_page.lbl_probe_status.setText(desc)
+        self.toast_banner.show_message("success", desc)
+
     def on_send_camera_to_visor(self, cam_id: str):
         def _worker():
-            jpg = self.camera_bridge.capture_snapshot(cam_id, force_fresh=True)
+            self.camera_bridge.warm_camera(cam_id)
+            jpg = self.camera_bridge.capture_snapshot(cam_id, force_fresh=True, allow_probe=True)
             cam = self.camera_bridge.get_camera(cam_id) or {"name": cam_id}
             if jpg:
                 self.signals.camera_frame_ready.emit(cam_id, jpg)
                 self._sync_cameras_to_esp()
                 self.serial_bridge.post_api("/api/cameras", {"action": "view", "id": cam_id})
             else:
-                self.signals.toast_requested.emit("warning", f"Nao foi possivel capturar imagem de {cam['name']}.")
+                _err_code, err_msg = self.camera_bridge.get_last_error(cam_id)
+                full_msg = f"{cam['name']}: {err_msg}"
+                self.signals.camera_event_logged.emit({
+                    "kind": "PROBE",
+                    "cam_name": cam["name"],
+                    "summary": full_msg,
+                    "probe_result": {"ok": False, "summary": full_msg},
+                    "ts": time.strftime("%H:%M:%S"),
+                })
+                self.signals.toast_requested.emit("warning", full_msg)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -731,6 +757,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
 
     def _handle_patrol_switch_bg(self, cam: dict, jpg: bytes):
         self.signals.camera_frame_ready.emit(cam["id"], jpg)
+        self.serial_bridge.post_api("/api/cameras", {"action": "view", "id": cam["id"]})
 
     def on_camera_frame_ready(self, cam_id: str, jpg: bytes):
         cam = self.camera_bridge.get_camera(cam_id) or {"name": cam_id}

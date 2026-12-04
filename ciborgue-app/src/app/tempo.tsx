@@ -7,11 +7,11 @@ import { useConfirm } from '../components/feedback-context';
 import { Sheet } from '../components/sheet';
 import { Action, Card, Field, Grid, Notice, Screen, Selection, Skeleton, Toggle, Txt, useAction, useDisabled, usePalette } from '../components/ui';
 import { TOUCH_TARGET } from '../constants/layout';
-import { days } from '../constants/robot';
+import { days, pomoPhases } from '../constants/robot';
 import { useResource } from '../hooks/use-resource';
 import { useResponsive } from '../hooks/use-responsive';
 import { mutate, refresh, send, trackTimer, useConnectionValue, useTelemetry } from '../stores/robot';
-import { duration, pad } from '../utils/format';
+import { duration, label, pad } from '../utils/format';
 
 type Timer = { seconds: number; label: string };
 type Session = { focus: number; rest: number; goal: string };
@@ -177,7 +177,12 @@ export default function Time() {
         <Card title="Pomodoro">
           {s?.pomo && snapshot ? (
             <>
-              <Txt muted>{s.goal || 'Em andamento'}</Txt>
+              <Txt>
+                {s.pomoPhase === 'FOCUS' || s.pomoPhase === 'BREAK'
+                  ? `${label(pomoPhases, s.pomoPhase)} · ${s.goal || 'Em andamento'}`
+                  : s.goal || 'Em andamento'}
+              </Txt>
+              {s.pomoTotal > 0 && <Txt muted>Duração da fase · {duration(s.pomoTotal)}</Txt>}
               <Countdown seconds={s.pomoRemaining} receivedAt={snapshot.receivedAt} />
               <Action
                 title="Parar sessão"

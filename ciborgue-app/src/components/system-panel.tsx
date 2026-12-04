@@ -41,6 +41,9 @@ export function SystemPanel({
           ['Sinal', s?.wifi ? metric(s.rssi, ' dBm') : '—'],
           ['Portal', s ? (s.portal ? 'Aberto' : 'Fechado') : '—'],
           ['Modo de rede', s?.network ?? '—'],
+          ['Identidade', s?.deviceName ? `${s.deviceName} (${s.deviceRoom || 'LAN'})` : '—'],
+          ['Colegas LAN', metric(s?.meshPeers ?? NaN)],
+          ['Bluetooth', s?.bleEnabled == null ? '—' : s.bleEnabled ? 'Ativo' : 'Desativado'],
         ]}
       />
       <SystemReadings
@@ -51,6 +54,7 @@ export function SystemPanel({
           ['Ligado há', duration(s?.uptime ?? NaN)],
           ['Heap livre', metric(s?.heap ?? NaN, ' KB')],
           ['PSRAM livre', metric(s?.psram ?? NaN, ' KB')],
+          ['Câmera no visor', s ? (s.camActive ? s.camId || 'Ativa' : 'Inativa') : '—'],
         ]}
       />
       <SystemReadings

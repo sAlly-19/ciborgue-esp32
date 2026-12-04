@@ -109,6 +109,7 @@ class SerialBridgeManager:
         self.signals = signals
         self.ser = None
         self.wifi_ip = None
+        self.device_wifi_ip: str | None = None
         self.http_session = requests.Session()
         self.lock = threading.Lock()
         self.lipsync_lock = threading.Lock()
@@ -182,7 +183,7 @@ class SerialBridgeManager:
 
     def post_api(self, path: str, payload: dict, target_ip: str | None = None, timeout: float = 4.0) -> dict | None:
         """Envia requisicao POST JSON para o endpoint HTTP do ESP32 ativo ou alvo informado."""
-        ip = (target_ip or self.wifi_ip or "").strip()
+        ip = (target_ip or self.wifi_ip or self.device_wifi_ip or "").strip()
         if not ip:
             return None
         clean_path = path if path.startswith("/") else f"/{path}"
@@ -313,9 +314,9 @@ class SerialBridgeManager:
 
         pomo = {
             "active": data.get("pomo_active", False),
-            "phase": "FOCUS",
+            "phase": data.get("pomo_phase") or ("FOCUS" if data.get("pomo_active") else "INACTIVE"),
             "rem_s": data.get("pomo_rem_s", 0),
-            "total_s": 1500,
+            "total_s": int(data.get("pomo_total_s") or 1500),
             "goal": data.get("pomo_goal", "Foco")
         }
         self.signals.pomodoro_updated.emit(pomo)
@@ -472,6 +473,12 @@ class SerialBridgeManager:
             raw_json = line.split("=", 1)[1].strip()
             try:
                 data = json.loads(raw_json)
+                if isinstance(data, dict):
+                    ip_str = str(data.get("ip", "") or "").strip()
+                    if data.get("wifi_ok") and ip_str and ip_str != "0.0.0.0":
+                        self.device_wifi_ip = ip_str
+                    elif "wifi_ok" in data and not data.get("wifi_ok"):
+                        self.device_wifi_ip = None
                 self.signals.telemetry_received.emit(data)
             except Exception:
                 pass

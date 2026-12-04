@@ -51,7 +51,7 @@ O arquivo fica em `android/app/build/outputs/apk/release/app-release.apk`, dentr
 
 É possível definir outro endereço inicial em `.env` com `EXPO_PUBLIC_CIBORGUE_HOST`. O app guarda o host no AsyncStorage. Senha Wi-Fi e chave Gemini ficam em memória durante a edição e são enviadas diretamente ao firmware, que as grava em NVS. O histórico do chat fica na memória da sessão. Use uma rede de confiança porque HTTP permite observar o conteúdo das requisições. O chat usa a chave configurada no robô e pode responder pelo mecanismo offline do firmware.
 
-**Início** reúne os controles rápidos e os painéis de expressões, LED, áudio e sistema. **Rotina** oferece presets de timer e Pomodoro, alarmes e acesso a tarefas e memórias. Em **Ajustes**, a seção **Aparência** salva a preferência de tema neste celular.
+**Início** reúne os controles rápidos (incluindo Câmeras e Multi-Ciborgue) e os painéis de expressões, LED, áudio e sistema. **Rotina** oferece presets de timer e Pomodoro, alarmes e acesso a tarefas e memórias. Em **Ajustes**, você configura identidade LAN, chave de grupo, Bluetooth no robô, aparência salva no aparelho e manutenção.
 
 ## API
 
@@ -80,9 +80,11 @@ O Bluetooth usa o módulo nativo `react-native-ble-plx`, incluído no APK local 
 | GET, POST | /api/memories | Listar, adicionar, remover e limpar |
 | GET, POST | /api/personality | Consultar personalidade ou exibir card |
 | POST | /api/pet, /api/desk_clock | Carinho e relógio de mesa |
-| POST | /api/config | Cidade, credenciais e fast path |
+| GET, POST | /api/cameras | Listar, abrir/parar Olho Mágico, Sentinela, Ronda e cadastrar/remover HTTP JPEG (`upsert`, `remove`) |
+| GET, POST | /api/mesh | Descobrir colegas LAN, intercomunicador, contágio emocional, Squad Sync, diálogo e coreografias |
+| POST | /api/config | Cidade, credenciais, fast path, identidade LAN e chave `mesh_key` |
 | POST | /api/sleep, /api/portal | Energia e portal cativo |
-| POST | /api/command | Comandos avançados e cancelamento do timer |
+| POST | /api/command | Comandos avançados (`CMD:TASKS_CARD`, `CMD:BLE=0/1`, `CMD:CAM_STOP`, etc.) |
 
 ## Comportamento do firmware
 

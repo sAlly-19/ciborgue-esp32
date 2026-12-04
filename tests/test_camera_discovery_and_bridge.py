@@ -8,9 +8,14 @@ from PIL import Image, ImageDraw
 from app.camera_bridge import (
     CameraBridgeService,
     compute_frame_motion_score,
+    extract_mjpeg_frames,
     resize_jpeg_for_tft,
 )
-from app.camera_discovery import parse_ws_discovery_xml, probe_camera_protocol
+from app.camera_discovery import (
+    parse_ws_discovery_xml,
+    probe_camera_protocol,
+    render_test_pattern_jpeg,
+)
 from app.secure_store import SecureLocalStore
 
 
@@ -117,5 +122,149 @@ def test_camera_bridge_http_token_auth_and_snapshot(tmp_path: Path):
             )
         assert r_ok.status_code == 200
         assert r_ok.content[:3] == b"\xff\xd8\xff"
+    finally:
+        bridge.stop()
+
+
+def test_extract_mjpeg_frames_splits_and_preserves_trailing_partial():
+    frame1 = _make_test_jpeg(64, 48, box_color=(200, 10, 10))
+    frame2 = _make_test_jpeg(64, 48, box_color=(10, 200, 10))
+    partial = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+    buf = bytearray(b"\x00\x01" + frame1 + b"\r\n--boundary\r\n" + frame2 + partial)
+
+    frames = extract_mjpeg_frames(buf)
+    assert len(frames) == 2
+    assert frames[0] == frame1
+    assert frames[1] == frame2
+    assert bytes(buf) == partial
+
+
+def test_render_test_pattern_jpeg_fits_tft_budget():
+    jpg = render_test_pattern_jpeg("Teste Local 296x240")
+    assert jpg[:3] == b"\xff\xd8\xff"
+    assert jpg[-2:] == b"\xff\xd9"
+    assert len(jpg) <= 32768
+    with Image.open(io.BytesIO(jpg)) as img:
+        assert img.size == (296, 240)
+
+
+def test_probe_camera_protocol_reports_rtsp_405_user_cmd_set():
+    with (
+        patch("app.camera_discovery._try_http_jpeg", return_value=None),
+        patch(
+            "app.camera_discovery.inspect_rtsp_endpoint",
+            return_value={
+                "reachable": True,
+                "status_code": 405,
+                "has_user_cmd_set": True,
+                "requires_auth": False,
+                "raw_status": "RTSP/1.0 405 Method Not Allowed",
+            },
+        ),
+        patch("app.camera_discovery.capture_rtsp_frame_ffmpeg", return_value=None) as mock_ff,
+    ):
+        res = probe_camera_protocol("192.0.2.170")
+
+    mock_ff.assert_not_called()
+    assert res["ok"] is False
+    assert res["error_code"] == "RTSP_405"
+    assert "Yoosee/Trolink" in res["summary"]
+
+
+def test_probe_camera_protocol_reports_rtsp_401_without_credentials():
+    with (
+        patch("app.camera_discovery._try_http_jpeg", return_value=None),
+        patch(
+            "app.camera_discovery.inspect_rtsp_endpoint",
+            return_value={
+                "reachable": True,
+                "status_code": 401,
+                "has_user_cmd_set": False,
+                "requires_auth": True,
+                "raw_status": "RTSP/1.0 401 Unauthorized",
+            },
+        ),
+        patch("app.camera_discovery.capture_rtsp_frame_ffmpeg", return_value=None) as mock_ff,
+    ):
+        res = probe_camera_protocol("192.0.2.171")
+
+    mock_ff.assert_not_called()
+    assert res["ok"] is False
+    assert res["error_code"] == "RTSP_401"
+
+
+def test_probe_camera_protocol_falls_back_to_udp_rtsp():
+    sample_jpg = _make_test_jpeg(296, 240)
+    calls: list[tuple[str, str]] = []
+
+    def _fake_ffmpeg(url: str, timeout: float = 5.5, transport: str = "tcp") -> bytes | None:
+        calls.append((url, transport))
+        if transport == "udp" and url.endswith("/onvif1"):
+            return sample_jpg
+        return None
+
+    with (
+        patch("app.camera_discovery._try_http_jpeg", return_value=None),
+        patch(
+            "app.camera_discovery.inspect_rtsp_endpoint",
+            return_value={
+                "reachable": True,
+                "status_code": 200,
+                "has_user_cmd_set": False,
+                "requires_auth": False,
+                "raw_status": "RTSP/1.0 200 OK",
+            },
+        ),
+        patch("app.camera_discovery.capture_rtsp_frame_ffmpeg", side_effect=_fake_ffmpeg),
+    ):
+        res = probe_camera_protocol("192.0.2.172")
+
+    assert res["ok"] is True
+    assert res["mode"] == "PC_BRIDGE_RTSP"
+    assert res["rtsp_transport"] == "udp"
+    assert res["resolved_url"] == "rtsp://192.0.2.172:554/onvif1"
+    assert any(t == "udp" for _, t in calls)
+
+
+def test_camera_bridge_503_no_probe_on_unresolved_and_200_on_test_pattern(tmp_path: Path):
+    store = SecureLocalStore(path=tmp_path / "store.json", protector=_MemProtector())
+    store.save_cameras([
+        {
+            "id": "cam-bad",
+            "name": "Sem URL",
+            "ip": "198.51.100.1",
+            "mode": "PC_BRIDGE_RTSP",
+            "resolved_url": "",
+        },
+        {
+            "id": "local-test",
+            "name": "Teste Local",
+            "ip": "127.0.0.1",
+            "custom_url": "test://pattern",
+            "mode": "PC_BRIDGE_TEST",
+            "resolved_url": "test://pattern",
+        },
+    ])
+    bridge = CameraBridgeService(store=store, port=0)
+
+    bridge._start_http_server()
+    try:
+        with patch("app.camera_bridge.probe_camera_protocol") as mock_probe:
+            r_bad = requests.get(
+                f"http://127.0.0.1:{bridge.port}/snapshot/cam-bad.jpg?token={bridge.token}",
+                timeout=2,
+            )
+        mock_probe.assert_not_called()
+        assert r_bad.status_code == 503
+        assert r_bad.headers.get("X-Bridge-Error") == "NO_RESOLVED_URL"
+
+        r_test = requests.get(
+            f"http://127.0.0.1:{bridge.port}/snapshot/local-test.jpg?token={bridge.token}",
+            timeout=2,
+        )
+        assert r_test.status_code == 200
+        assert r_test.content[:3] == b"\xff\xd8\xff"
+        with Image.open(io.BytesIO(r_test.content)) as img:
+            assert img.size == (296, 240)
     finally:
         bridge.stop()

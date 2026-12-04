@@ -34,6 +34,7 @@ class CamerasPage(QWidget):
         on_analyze_vision,
         on_toggle_sentinel,
         on_toggle_patrol,
+        on_add_local_source=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -45,6 +46,7 @@ class CamerasPage(QWidget):
         self._on_analyze_vision = on_analyze_vision
         self._on_toggle_sentinel = on_toggle_sentinel
         self._on_toggle_patrol = on_toggle_patrol
+        self._on_add_local_source = on_add_local_source or (lambda: None)
 
         self._selected_id = ""
         self._discovered: list[dict] = []
@@ -74,6 +76,10 @@ class CamerasPage(QWidget):
         tbox.addWidget(lbl_title)
         tbox.addWidget(lbl_sub)
         hdr.addLayout(tbox, stretch=1)
+
+        self.btn_add_local = QPushButton("Adicionar Teste / Webcam")
+        self.btn_add_local.clicked.connect(self._on_add_local_source)
+        hdr.addWidget(self.btn_add_local)
 
         self.btn_scan = QPushButton("Escanear Rede (ONVIF/LAN)")
         self.btn_scan.setProperty("variant", "primary")
@@ -245,8 +251,18 @@ class CamerasPage(QWidget):
 
         known_ips = {c.get("ip") for c in self._cameras if c.get("ip")}
         for c in self._cameras:
-            tag = "SENTINELA" if c.get("sentinel") else ("DIRETO" if c.get("mode") == "ESP32_DIRECT_JPEG" else "BRIDGE")
-            it = QListWidgetItem(f"[{tag}] {c.get('name')} ({c.get('ip') or 'URL custom'})")
+            mode = c.get("mode", "")
+            if c.get("sentinel"):
+                tag = "SENTINELA"
+            elif mode == "ESP32_DIRECT_JPEG":
+                tag = "DIRETO"
+            elif mode == "PC_BRIDGE_TEST":
+                tag = "TESTE"
+            elif mode == "PC_BRIDGE_WEBCAM":
+                tag = "WEBCAM"
+            else:
+                tag = "BRIDGE"
+            it = QListWidgetItem(f"[{tag}] {c.get('name')} ({c.get('ip') or 'Bridge local'})")
             it.setData(Qt.UserRole, ("saved", c))
             self.list_cams.addItem(it)
 
@@ -257,6 +273,14 @@ class CamerasPage(QWidget):
             it = QListWidgetItem(f"[ENCONTRADA · {d.get('source', 'LAN')}] {d.get('name')} ({d.get('ip')}) portas:{ports}")
             it.setData(Qt.UserRole, ("discovered", d))
             self.list_cams.addItem(it)
+
+    def select_camera_by_id(self, cam_id: str):
+        for i in range(self.list_cams.count()):
+            it = self.list_cams.item(i)
+            meta = it.data(Qt.UserRole)
+            if meta and meta[0] == "saved" and meta[1].get("id") == cam_id:
+                self.list_cams.setCurrentItem(it)
+                return
 
     def _on_select_list_item(self, current: QListWidgetItem | None, _prev=None):
         if not current:

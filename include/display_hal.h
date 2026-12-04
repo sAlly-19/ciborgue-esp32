@@ -305,6 +305,20 @@ private:
     String pcAction = "";
     String pcParam = "";
 
+    String intercomFrom = "";
+    String intercomMsg = "";
+    String minigameTitle = "";
+    String minigameLine1 = "";
+    String minigameLine2 = "";
+    int eyePassDir = 1;
+    unsigned long eyePassStartMs = 0;
+
+    String camLabel = "Camera Wi-Fi";
+    String camBadge = "AO VIVO";
+    String camCaption = "";
+    String camStatusText = "AGUARDANDO FRAME DA CAMERA...";
+    bool camFrameReady = false;
+
     float lipAmp = 0.0f;
     float lipZcr = 0.0f;
     uint32_t lipSampleMs = 0;
@@ -320,8 +334,11 @@ private:
 
 #if ENABLE_PHYSICAL_DISPLAY
     LGFX_Sprite canvas;
+    LGFX_Sprite camSprite;
     bool spriteReady = false;
+    bool camSpriteReady = false;
     bool canvasNeedsByteSwap = false;
+    SemaphoreHandle_t camMux = nullptr;
     bool backlightPwmAttached = false;
     bool previousFrameValid = false;
     uint16_t* previousFrame = nullptr;
@@ -589,6 +606,56 @@ private:
         (void)now;
     }
 
+    static bool parseJpegDimensions(const uint8_t* data, size_t len, uint16_t& wOut, uint16_t& hOut) {
+        if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+        size_t pos = 2;
+        while (pos + 3 < len) {
+            if (data[pos] != 0xFF) {
+                ++pos;
+                continue;
+            }
+            while (pos < len && data[pos] == 0xFF) ++pos;
+            if (pos >= len) break;
+            const uint8_t marker = data[pos++];
+            if (marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+            if (pos + 2 > len) break;
+            const uint16_t segLen = ((uint16_t)data[pos] << 8) | data[pos + 1];
+            if (segLen < 2 || pos + segLen > len) break;
+            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+                if (segLen >= 7 && pos + 7 <= len) {
+                    hOut = ((uint16_t)data[pos + 3] << 8) | data[pos + 4];
+                    wOut = ((uint16_t)data[pos + 5] << 8) | data[pos + 6];
+                    return (wOut > 0 && hOut > 0);
+                }
+                return false;
+            }
+            pos += segLen;
+        }
+        return false;
+    }
+
+    void drawWrappedText(int x, int y, int maxCols, int maxLines, int lineH, const String& text, uint16_t fg, uint16_t bg) {
+        canvas.setTextSize(1);
+        canvas.setTextColor(fg, bg);
+        String remaining = text;
+        remaining.trim();
+        for (int line = 0; line < maxLines && remaining.length() > 0; ++line) {
+            String chunk;
+            if ((int)remaining.length() <= maxCols) {
+                chunk = remaining;
+                remaining = "";
+            } else {
+                int split = remaining.lastIndexOf(' ', maxCols);
+                if (split <= 0) split = maxCols;
+                chunk = remaining.substring(0, split);
+                remaining = remaining.substring(split);
+                remaining.trim();
+            }
+            canvas.setCursor(x, y + line * lineH);
+            canvas.print(chunk);
+        }
+    }
+
     void drawCardContent(DisplayWidgetType wtype, unsigned long now, float remainRatio,
                          const String& cTime, const String& cDate, const String& cWd,
                          const WeatherCache& wc, const std::vector<String>& titles,
@@ -597,7 +664,12 @@ private:
                          int tRem, int tTot, const String& tLbl,
                          const PetState& ps, const String& mLabel,
                          const String& aTime, const String& aLbl, const String& aHint,
-                         const String& pcAct, const String& pcPrm) {
+                         const String& pcAct, const String& pcPrm,
+                         const String& icFrom, const String& icMsg,
+                         const String& mgTitle, const String& mgLine1, const String& mgLine2,
+                         int epDir, unsigned long epStartMs,
+                         const String& cLabel, const String& cBadge, const String& cCaption,
+                         const String& cStatus, bool cReady) {
         if (wtype == WIDGET_ALARM_RING) {
             bool flash = ((now / 260) % 2) == 0;
             uint16_t acc = flash ? 0xFD20 : 0xF800;
@@ -818,6 +890,87 @@ private:
             canvas.setTextColor(0x94B2, 0x0883);
             canvas.setCursor(30, 160);
             canvas.print(pcPrm.substring(0, 36));
+            return;
+        }
+
+        if (wtype == WIDGET_CAMERA) {
+            if (cReady && camSpriteReady) {
+                if (camMux) xSemaphoreTake(camMux, portMAX_DELAY);
+                const void* srcBuf = camSprite.getBuffer();
+                void* dstBuf = canvas.getBuffer();
+                if (srcBuf && dstBuf) {
+                    memcpy(dstBuf, srcBuf, (size_t)FACE_SCREEN_W * FACE_SCREEN_H * sizeof(uint16_t));
+                }
+                if (camMux) xSemaphoreGive(camMux);
+            } else {
+                canvas.fillScreen(0x0841);
+                String st = cStatus.length() > 0 ? cStatus : String("AGUARDANDO FRAME DA CAMERA...");
+                const bool isErr = (st.indexOf("ERRO") >= 0) || (st.indexOf("TIMEOUT") >= 0) ||
+                                   (st.indexOf("503") >= 0) || (st.indexOf("401") >= 0) ||
+                                   (st.indexOf("FALHA") >= 0);
+                drawWrappedText(18, 96, 43, 4, 14, st, isErr ? 0xFE60 : 0x94B2, 0x0841);
+            }
+
+            const bool isSent = cBadge.indexOf("SENTINELA") >= 0;
+            const uint16_t acc = isSent ? 0xF800 : 0x3DFD;
+            canvas.fillRect(0, 0, FACE_SCREEN_W, 24, 0x0841);
+            canvas.setTextSize(1);
+            canvas.setTextColor(0xFFFF, 0x0841);
+            canvas.setCursor(10, 8);
+            canvas.print(cLabel.substring(0, 24));
+            String bUp = cBadge;
+            bUp.toUpperCase();
+            int bw = (int)bUp.length() * 6;
+            canvas.setTextColor(acc, 0x0841);
+            canvas.setCursor(max(160, FACE_SCREEN_W - 10 - bw), 8);
+            canvas.print(bUp.substring(0, 16));
+            canvas.drawFastHLine(0, 24, FACE_SCREEN_W, acc);
+
+            if (cCaption.length() > 0) {
+                canvas.fillRect(0, FACE_SCREEN_H - 28, FACE_SCREEN_W, 28, 0x0841);
+                drawWrappedText(8, FACE_SCREEN_H - 24, 46, 2, 10, cCaption, 0xE71C, 0x0841);
+            }
+            if (remainRatio >= 0.0f) {
+                int fw = max(4, (int)(FACE_SCREEN_W * constrain(remainRatio, 0.0f, 1.0f)));
+                canvas.fillRect(0, FACE_SCREEN_H - 3, FACE_SCREEN_W, 3, 0x18E3);
+                canvas.fillRect(0, FACE_SCREEN_H - 3, fw, 3, acc);
+            }
+            return;
+        }
+
+        if (wtype == WIDGET_INTERCOM) {
+            String badge = icFrom.length() > 0 ? icFrom.substring(0, 14) : String("COLEGA");
+            badge.toUpperCase();
+            drawCardFrame(0x3DFD, "RECADO LAN", badge.c_str(), remainRatio);
+            canvas.setTextSize(1);
+            canvas.setTextColor(0x3DFD, 0x0883);
+            canvas.setCursor(22, 48);
+            canvas.print(String("De: ") + icFrom.substring(0, 34));
+            drawWrappedText(22, 68, 41, 7, 15, icMsg, 0xFFFF, 0x0883);
+            return;
+        }
+
+        if (wtype == WIDGET_MINIGAME) {
+            String hdr = mgTitle.length() > 0 ? mgTitle.substring(0, 22) : String("JOGO EM DUPLA");
+            hdr.toUpperCase();
+            drawCardFrame(0xA1BF, hdr.c_str(), "DUPLA", remainRatio);
+            canvas.setTextColor(0xFFFF, 0x0883);
+            canvas.setTextSize(2);
+            int l1x = max(20, (FACE_SCREEN_W - (int)mgLine1.length() * 12) / 2);
+            canvas.setCursor(l1x, 82);
+            canvas.print(mgLine1.substring(0, 21));
+            drawWrappedText(22, 128, 41, 3, 14, mgLine2, 0xFE60, 0x0883);
+            return;
+        }
+
+        if (wtype == WIDGET_EYE_PASS) {
+            drawCardFrame(0x3DFD, "COREOGRAFIA LAN", "ONDA", remainRatio);
+            float phase = fmodf((float)(now - epStartMs) * 0.00085f, 1.0f);
+            if (epDir < 0) phase = 1.0f - phase;
+            int orbX = 34 + (int)roundf(phase * 228.0f);
+            int orbY = 128;
+            canvas.fillCircle(orbX, orbY, 30, 0x02B5);
+            canvas.fillCircle(orbX, orbY, 15, 0x3DFD);
             return;
         }
     }
@@ -1260,7 +1413,8 @@ public:
         }
 #if ENABLE_PHYSICAL_DISPLAY
         tftMux = xSemaphoreCreateMutex();
-        if (!tftMux) {
+        camMux = xSemaphoreCreateMutex();
+        if (!tftMux || !camMux) {
             Serial.println("EVT:LOG=TFT falha ao criar mutex");
             return;
         }
@@ -1280,6 +1434,10 @@ public:
             Serial.println("EVT:LOG=TFT falha ao alocar canvas RGB565");
             return;
         }
+        camSprite.setColorDepth(16);
+        camSprite.setPsram(true);
+        camSprite.setSwapBytes(true);
+        camSpriteReady = camSprite.createSprite(FACE_SCREEN_W, FACE_SCREEN_H);
         drawColorTest();
         const auto* rgb = static_cast<const uint8_t*>(canvas.getBuffer());
         const uint8_t* green = rgb + 99 * 2;
@@ -1343,6 +1501,9 @@ public:
     void dismissOverlay() {
         lockState();
         if (!alarmRinging) {
+            if (activeWidget == WIDGET_CAMERA) {
+                camFrameReady = false;
+            }
             activeWidget = WIDGET_NONE;
             widgetUntilMs = 0;
         }
@@ -1475,6 +1636,119 @@ public:
         unlockState();
     }
 
+    void showIntercomWidget(const String& from, const String& message, unsigned long durMs = 9000UL) {
+        lockState();
+        intercomFrom = from;
+        intercomMsg = message;
+        activeWidget = WIDGET_INTERCOM;
+        widgetDurationMs = durMs;
+        widgetUntilMs = millis() + durMs;
+        unlockState();
+    }
+
+    void showMinigameWidget(const String& title, const String& line1, const String& line2, unsigned long durMs = 6000UL) {
+        lockState();
+        minigameTitle = title;
+        minigameLine1 = line1;
+        minigameLine2 = line2;
+        activeWidget = WIDGET_MINIGAME;
+        widgetDurationMs = durMs;
+        widgetUntilMs = millis() + durMs;
+        unlockState();
+    }
+
+    void showEyePassWidget(int direction = 1, unsigned long durMs = 3500UL) {
+        lockState();
+        eyePassDir = (direction < 0) ? -1 : 1;
+        eyePassStartMs = millis();
+        activeWidget = WIDGET_EYE_PASS;
+        widgetDurationMs = durMs;
+        widgetUntilMs = millis() + durMs;
+        unlockState();
+    }
+
+    void showCameraLoading(const String& label, const String& badge, const String& caption, unsigned long durMs = CAM_VIEW_DEFAULT_TIMEOUT_MS) {
+        lockState();
+        camLabel = label;
+        camBadge = badge;
+        camCaption = caption;
+        camStatusText = "AGUARDANDO FRAME DA CAMERA...";
+        camFrameReady = false;
+        activeWidget = WIDGET_CAMERA;
+        widgetDurationMs = durMs;
+        widgetUntilMs = millis() + durMs;
+        unlockState();
+    }
+
+    void setCameraStatusText(const String& status) {
+        lockState();
+        camStatusText = status;
+        unlockState();
+    }
+
+    bool updateCameraFrame(const uint8_t* jpgData, size_t jpgLen,
+                           const String& label, const String& badge, const String& caption,
+                           unsigned long durMs) {
+        bool decodedOk = false;
+#if ENABLE_PHYSICAL_DISPLAY
+        if (camSpriteReady && jpgData && jpgLen >= 4) {
+            uint16_t jw = 0, jh = 0;
+            float scale = 0.0f;
+            if (parseJpegDimensions(jpgData, jpgLen, jw, jh) && jw > 0 && jh > 0) {
+                scale = (jw > FACE_SCREEN_W || jh > FACE_SCREEN_H)
+                            ? min((float)FACE_SCREEN_W / (float)jw, (float)FACE_SCREEN_H / (float)jh)
+                            : 1.0f;
+            }
+            if (camMux) xSemaphoreTake(camMux, portMAX_DELAY);
+            camSprite.fillScreen(TFT_BLACK);
+            decodedOk = camSprite.drawJpg(
+                jpgData,
+                (uint32_t)jpgLen,
+                0,
+                0,
+                FACE_SCREEN_W,
+                FACE_SCREEN_H,
+                0,
+                0,
+                scale,
+                scale,
+                lgfx::datum_t::middle_center
+            );
+            if (camMux) xSemaphoreGive(camMux);
+        }
+#else
+        (void)jpgData;
+        (void)jpgLen;
+#endif
+        lockState();
+        camLabel = label;
+        camBadge = badge;
+        camCaption = caption;
+        camFrameReady = decodedOk;
+        activeWidget = WIDGET_CAMERA;
+        widgetDurationMs = durMs;
+        widgetUntilMs = millis() + durMs;
+        unlockState();
+        return decodedOk;
+    }
+
+    void clearCameraWidget() {
+        lockState();
+        if (activeWidget == WIDGET_CAMERA) {
+            activeWidget = WIDGET_NONE;
+            widgetUntilMs = 0;
+        }
+        camFrameReady = false;
+        unlockState();
+    }
+
+    bool isCameraWidgetActive() const {
+        lockState();
+        bool v = (activeWidget == WIDGET_CAMERA);
+        unlockState();
+        return v;
+    }
+
     bool isPhysicalDisplayReady() const {
 #if ENABLE_PHYSICAL_DISPLAY
         return spriteReady;
@@ -1571,6 +1845,10 @@ public:
         unsigned long wUntil = 0, wDur = WIDGET_DEFAULT_DURATION_MS;
         bool dClock = false, aRing = false;
         String cTime, cDate, cWd, pGoal, tLbl, mLbl, aTime, aLbl, aHint, pcAct, pcPrm, badge;
+        String icFrom, icMsg, mgTitle, mgLine1, mgLine2, cLabel, cBadge, cCaption, cStatus;
+        int epDir = 1;
+        unsigned long epStartMs = 0;
+        bool cReady = false;
         WeatherCache wc;
         std::vector<String> tTitles;
         std::vector<bool> tDone;
@@ -1580,6 +1858,9 @@ public:
 
         lockState();
         if (activeWidget != WIDGET_NONE && widgetUntilMs > 0 && (long)(now - widgetUntilMs) >= 0) {
+            if (activeWidget == WIDGET_CAMERA) {
+                camFrameReady = false;
+            }
             activeWidget = WIDGET_NONE;
             widgetUntilMs = 0;
         }
@@ -1594,6 +1875,10 @@ public:
         ps = petState; mLbl = moodLabel;
         aTime = alarmTimeStr; aLbl = alarmLabel; aHint = nextAlarmHint;
         pcAct = pcAction; pcPrm = pcParam; badge = netBadge;
+        icFrom = intercomFrom; icMsg = intercomMsg;
+        mgTitle = minigameTitle; mgLine1 = minigameLine1; mgLine2 = minigameLine2;
+        epDir = eyePassDir; epStartMs = eyePassStartMs;
+        cLabel = camLabel; cBadge = camBadge; cCaption = camCaption; cStatus = camStatusText; cReady = camFrameReady;
         unlockState();
 
         updateFaceMotion(state, emotion, now, curW == WIDGET_NONE && !dClock);
@@ -1610,7 +1895,9 @@ public:
             drawCardContent(effective, now, remainRatio,
                             cTime, cDate, cWd, wc, tTitles, tDone, dCnt, tCnt,
                             isFocus, pRem, pTot, pGoal, tRem, tTot, tLbl,
-                            ps, mLbl, aTime, aLbl, aHint, pcAct, pcPrm);
+                            ps, mLbl, aTime, aLbl, aHint, pcAct, pcPrm,
+                            icFrom, icMsg, mgTitle, mgLine1, mgLine2,
+                            epDir, epStartMs, cLabel, cBadge, cCaption, cStatus, cReady);
             canvas.endWrite();
             pushCanvasViaSpi();
             xSemaphoreGive(tftMux);
@@ -1692,6 +1979,9 @@ public:
 #else
         lockState();
         if (activeWidget != WIDGET_NONE && widgetUntilMs > 0 && (long)(now - widgetUntilMs) >= 0) {
+            if (activeWidget == WIDGET_CAMERA) {
+                camFrameReady = false;
+            }
             activeWidget = WIDGET_NONE;
             widgetUntilMs = 0;
         }

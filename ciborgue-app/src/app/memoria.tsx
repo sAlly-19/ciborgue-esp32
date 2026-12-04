@@ -6,7 +6,7 @@ import { useConfirm } from '../components/feedback-context';
 import { Action, BalancedColumns, Card, Field, Grid, Notice, Row, Screen, Skeleton, Txt, useAction, useDisabled, usePalette } from '../components/ui';
 import { useResource } from '../hooks/use-resource';
 import { useResponsive } from '../hooks/use-responsive';
-import { mutate, useRobot } from '../stores/robot';
+import { mutate, send, useRobot } from '../stores/robot';
 
 export default function Memory() {
   const router = useRouter();
@@ -73,6 +73,17 @@ export default function Memory() {
               }
             />
           </Grid>
+          <Action
+            title="Mostrar tarefas no visor"
+            icon="tv-outline"
+            disabled={disabled}
+            onPress={() =>
+              void a.run(
+                () => send('command', { cmd: 'CMD:TASKS_CARD' }),
+                'Cartão de tarefas exibido no visor.',
+              )
+            }
+          />
           {items.pending && !items.value && <Skeleton />}
           <Notice text={items.error} failed />
           {items.value &&

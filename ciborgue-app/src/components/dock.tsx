@@ -19,6 +19,8 @@ export const dockTabs: { name: string; title: string; icon: IconName }[] = [
 export const parentTab: Record<string, string> = {
   leds: 'index',
   expressoes: 'index',
+  cameras: 'index',
+  rede: 'index',
   memoria: 'tempo',
   avancado: 'configuracoes',
   bluetooth: 'configuracoes',

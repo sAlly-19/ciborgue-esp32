@@ -32,8 +32,23 @@ export const colors: Record<string, [number, number, number]> = {
   branco: [220, 220, 220], desligar: [0, 0, 0],
 };
 export const days = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+export const pomoPhases = { FOCUS: 'Foco', BREAK: 'Pausa', INACTIVE: 'Inativo' } as const;
+export const meshChoreoModes = {
+  wave_rgb: 'Onda RGB',
+  eye_pass: 'Olhar passando',
+  rps_game: 'Pedra-Papel-Tesoura',
+} as const;
+export const meshQuickEmotions = {
+  HAPPY: 'Feliz',
+  LOVE: 'Apaixonado',
+  SURPRISED: 'Surpreso',
+  ANGRY: 'Bravo',
+  WINK: 'Piscadinha',
+  COOL: 'Chavoso',
+} as const;
 export const fixedCommands = [
   'PING', 'CMD:GET_STATUS', 'CMD:SLEEP', 'CMD:ECO', 'CMD:WAKE', 'CMD:PET', 'CMD:TFT_TEST',
   'CMD:PORTAL', 'CMD:PORTAL_STOP', 'CMD:AP_DEBUG', 'CMD:CLEAR_HISTORY', 'CMD:WIDGET_CLOSE',
+  'CMD:TASKS_CARD', 'CMD:CAM_STOP', 'CMD:BLE_PIN', 'CMD:BLE=0', 'CMD:BLE=1',
   'CMD:TASK_CLEAR', 'CMD:MEM_CLEAR', 'CMD:ALARM_CLEAR', 'CMD:POMO_STOP', 'CMD:TIMER_STOP', 'CMD:MOOD_CARD',
 ];

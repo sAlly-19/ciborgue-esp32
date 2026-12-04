@@ -56,7 +56,10 @@ private:
         "salvar memórias/notas permanentes ('salvar_memoria_usuario'), gerenciar lista de tarefas To-Do ('gerenciar_tarefas'), "
         "gerenciar despertadores recorrentes ('gerenciar_alarmes'), ativar/sair do relógio de mesa ('modo_relogio'), mostrar seu humor/afeto ('ver_humor_robo'), "
         "dar o resumo/bom dia ('briefing_do_dia'), iniciar/parar sessões de estudo ('iniciar_pomodoro'), "
-        "controlar o PC Windows ('controlar_computador'), ajustar som/volume nativo ('configurar_audio') ou dormir/modo eco ('modo_sono').";
+        "controlar o PC Windows ('controlar_computador'), ajustar som/volume nativo ('configurar_audio'), "
+        "visualizar/fechar câmeras Wi-Fi ou alternar modo sentinela/ronda ('controlar_cameras'), "
+        "enviar recados, emoções, coreografias ou iniciar diálogo na rede Multi-Ciborgue ('rede_ciborgues') "
+        "ou dormir/modo eco ('modo_sono').";
 
     void appendToHistory(const String& role, const String& text) {
         if (text.length() == 0) return;
@@ -348,6 +351,65 @@ public:
             return fallbackToolSummary;
         }
         return "Pronto!";
+    }
+
+    String askShortDialog(const String& peerName, const String& topic,
+                          const String& prevMessage, int turn, int maxTurns) {
+        String cleanPeer = peerName.length() > 0 ? peerName : String("colega");
+        String cleanTopic = topic.length() > 0 ? topic : String("nosso dia");
+        String fallback = String("Oi ") + cleanPeer + "! Tudo otimo por aqui falando sobre " + cleanTopic + ".";
+
+        if (!nvs.isWifiConnected() || !nvs.hasGeminiKey() || isCircuitOpen()) {
+            return fallback;
+        }
+
+        String apiKey = nvs.getGeminiKey();
+        String prompt = String("Voce esta conversando na rede local com outro robo Ciborgue chamado '") + cleanPeer +
+                        "' (turno " + String(turn) + " de " + String(maxTurns) + ") sobre: '" + cleanTopic + "'. ";
+        if (prevMessage.length() > 0) {
+            prompt += String("Ele acabou de dizer: \"") + prevMessage + "\". ";
+        }
+        prompt += "Responda com apenas 1 frase curta, divertida e natural em portugues do Brasil, "
+                  "comecando com uma tag como [HAPPY], [WINK] ou [CURIOUS], sem markdown.";
+
+        JsonDocument reqDoc;
+        reqDoc["system_instruction"]["parts"][0]["text"] =
+            "Voce eh o robo Ciborgue dialogando brevemente com outro Ciborgue. Seja simpatico e conciso (maximo 20 palavras).";
+        reqDoc["generationConfig"]["maxOutputTokens"] = 90;
+        reqDoc["generationConfig"]["temperature"] = 0.8;
+        reqDoc["contents"][0]["role"] = "user";
+        reqDoc["contents"][0]["parts"][0]["text"] = prompt;
+
+        String payload;
+        serializeJson(reqDoc, payload);
+
+        String rawResp;
+        String activeModel = "";
+        int status = sendGeminiPost(apiKey, payload, rawResp, activeModel);
+        if (status != 200) {
+            return fallback;
+        }
+
+        JsonDocument respDoc;
+        if (deserializeJson(respDoc, rawResp)) {
+            return fallback;
+        }
+
+        JsonArray parts = respDoc["candidates"][0]["content"]["parts"].as<JsonArray>();
+        if (parts.isNull() || parts.size() == 0) {
+            return fallback;
+        }
+
+        String reply = "";
+        for (JsonObject part : parts) {
+            if (part["text"].is<const char*>()) {
+                reply += part["text"].as<String>();
+            }
+        }
+        extractAndApplyEmotionTag(reply);
+        reply.replace("\n", " ");
+        reply.trim();
+        return reply.length() > 0 ? reply : fallback;
     }
 };
 

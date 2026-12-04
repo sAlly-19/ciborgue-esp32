@@ -17,6 +17,8 @@ export function lipSyncCommand(amplitude: string, crossings: string) {
 
 export function knownCommand(cmd: string) {
   if (fixedCommands.includes(cmd) || /^CMD:TFT_(ROT=[0-3]|INV=[01])$/.test(cmd)) return true;
+  if (/^CMD:CAM_(VIEW=.+|SENTINEL=[01]|PATROL=[01](?:\|\d{1,3})?)$/.test(cmd)) return true;
+  if (/^CMD:(IDENTITY=[^|\r\n]+(?:\|[^|\r\n]+)?|MESH_KEY=[^\r\n]*)$/.test(cmd)) return true;
   if (cmd.startsWith('EMOTION:')) return Object.hasOwn(emotions, cmd.slice(8));
   if (cmd.startsWith('STATE:')) return Object.hasOwn(states, cmd.slice(6));
   if (/^CMD:TFT_BRI=\d{1,3}$/.test(cmd)) return Number(cmd.slice(12)) <= 255;

@@ -1,14 +1,18 @@
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestRenderer, type ReactTestRendererJSON } from 'react-test-renderer';
 import { useEffect, type ComponentProps } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { Countdown } from '../src/components/countdown';
 import { Dock } from '../src/components/dock';
 import { FeedbackProvider } from '../src/components/feedback';
 import { useConfirm } from '../src/components/feedback-context';
-import { ExpressionControls } from '../src/components/robot-controls';
+import { AudioControls, ExpressionControls } from '../src/components/robot-controls';
 import Settings from '../src/app/configuracoes';
 import Chat from '../src/app/chat';
 import Dashboard from '../src/app/index';
+import CamerasScreen from '../src/app/cameras';
+import MeshScreen from '../src/app/rede';
+import Memory from '../src/app/memoria';
+import Time from '../src/app/tempo';
 import { Action, Card, ConnectionLine, Grid, Screen, Selection, Toggle, Txt } from '../src/components/ui';
 
 vi.mock('react-native', () => ({
@@ -64,22 +68,66 @@ vi.mock('expo-haptics', () => ({
   ImpactFeedbackStyle: { Light: 'light', Medium: 'medium', Heavy: 'heavy' },
 }));
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
-let mockTelemetry: { data?: { timerTotal?: number; pomo?: boolean; ringing?: boolean }; receivedAt?: number } | null = null;
+let mockTelemetry: {
+  data?: {
+    timerTotal?: number;
+    pomo?: boolean;
+    pomoPhase?: string;
+    pomoRemaining?: number;
+    pomoTotal?: number;
+    goal?: string;
+    ringing?: boolean;
+  };
+  receivedAt?: number;
+} | null = null;
+const mockRead = vi.fn(async (path: string) => {
+  if (path === 'cameras') {
+    return {
+      viewing: false, activeId: '', activeName: '', activeBadge: 'AO VIVO',
+      sentinelEnabled: false, patrolEnabled: false, patrolIntervalS: 10, count: 1,
+      cameras: [{ id: 'cam-1', name: 'Portão', mode: 'BRIDGE', sentinel: true, hasUrl: true }],
+    };
+  }
+  if (path === 'mesh') {
+    return {
+      deviceId: 'cib-1', deviceName: 'Ciborgue Sala', deviceRoom: 'Sala',
+      peers: [{ id: 'cib-2', name: 'Ciborgue Quarto', room: 'Quarto', ip: '192.168.1.33', state: 'IDLE', emotion: 'HAPPY', rssi: -52 }],
+    };
+  }
+  if (path === 'tasks') return [{ id: 1, title: 'Revisar LEDs', done: false }];
+  if (path === 'memories' || path === 'alarms') return [];
+  return { pets: 5, chats: 2, label: 'Feliz' };
+});
+const mockMutate = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ ok: true, message: 'OK', peers: [], cameras: [] }));
 vi.mock('../src/stores/robot', () => ({
   useConnection: () => mockConnection,
   useConnectionValue: (select: (state: typeof mockConnection) => unknown) => select(mockConnection),
   useTelemetry: () => mockTelemetry,
   useRobot: (select: (state: typeof robotStatus) => unknown) => select(robotStatus),
   send: (...args: unknown[]) => sendCommand(...args),
-  read: vi.fn().mockResolvedValue({ pets: 5, chats: 2, label: 'Feliz' }),
+  mutate: (...args: unknown[]) => mockMutate(...args),
+  refresh: vi.fn().mockResolvedValue(undefined),
+  read: (path: string, _decode: unknown, _signal?: AbortSignal) => mockRead(path),
   errorText: (e: unknown) => (e instanceof Error ? e.message : String(e)),
 }));
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-let mockConnection: { host?: string; online: boolean; syncing: boolean; ready: boolean; error: string } = {
-  host: '192.168.1.50', online: false, syncing: false, ready: true, error: 'Confira o Wi-Fi.',
+let mockConnection: { host?: string; online: boolean; syncing: boolean; ready: boolean; error: string; busy?: boolean } = {
+  host: '192.168.1.50', online: false, syncing: false, ready: true, error: 'Confira o Wi-Fi.', busy: false,
 };
-const robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 2, capabilities: { emotions: null as string[] | null } };
+type MockRobotStatus = {
+  state: string;
+  emotion: string;
+  revision: number;
+  capabilities: { emotions: string[] | null; cameraUpsert?: boolean; mesh?: boolean };
+  sfxPhysical?: boolean | null;
+  bleEnabled?: boolean | null;
+  meshPeers?: number;
+  camActive?: boolean;
+  camSentinel?: boolean;
+  camPatrol?: boolean;
+};
+let robotStatus: MockRobotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 2, capabilities: { emotions: null } };
 const sendCommand = vi.fn();
 const keyboardListeners = new Map<string, () => void>();
 const timings = vi.fn();
@@ -87,12 +135,28 @@ let reduceMotion = true;
 let fontScale = 1;
 let component: ReactTestRenderer | undefined;
 
+function collectText(node: ReactTestRendererJSON | ReactTestRendererJSON[] | null): string {
+  if (!node) return '';
+  if (Array.isArray(node)) return node.map(collectText).join(' ');
+  const children = node.children ?? [];
+  if (children.every(child => typeof child === 'string')) return children.join('');
+  return children
+    .map(child => (typeof child === 'string' ? child : collectText(child)))
+    .join(' ');
+}
+
 afterEach(() => {
   if (component) act(() => component?.unmount());
   component = undefined;
   vi.useRealTimers();
   reduceMotion = true;
   fontScale = 1;
+  mockTelemetry = null;
+  mockConnection = { host: '192.168.1.50', online: false, syncing: false, ready: true, error: 'Confira o Wi-Fi.', busy: false };
+  robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 2, capabilities: { emotions: null } };
+  sendCommand.mockClear();
+  mockMutate.mockClear();
+  mockRead.mockClear();
 });
 
 test('a linha de conexão mantém o estado online estável durante a consulta periódica', () => {
@@ -336,5 +400,84 @@ test('o Dashboard dispara o envio de carinho com feedback e pulso tátil', async
   await act(async () => { petButton.props.onPress(); });
   expect(sendCommand).toHaveBeenCalledWith('pet');
   expect(hapticsImpact).toHaveBeenCalledWith('medium');
+});
+
+test('CamerasScreen exibe câmeras, envia comandos e cadastra câmera HTTP JPEG sem emojis', async () => {
+  mockConnection = { host: '192.168.1.50', online: true, syncing: false, ready: true, error: '', busy: false };
+  robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 3, capabilities: { emotions: null, cameraUpsert: true } };
+  mockMutate.mockResolvedValue({
+    viewing: true, activeId: 'cam-1', activeName: 'Portão', activeBadge: 'AO VIVO',
+    sentinelEnabled: false, patrolEnabled: false, patrolIntervalS: 10, count: 1,
+    cameras: [{ id: 'cam-1', name: 'Portão', mode: 'BRIDGE', sentinel: true, hasUrl: true }],
+  });
+
+  await act(async () => { component = create(<FeedbackProvider><CamerasScreen /></FeedbackProvider>); });
+  const text = collectText(component!.toJSON());
+  expect(text).toContain('Portão');
+  expect(/\p{Extended_Pictographic}/u.test(text)).toBe(false);
+
+  const viewBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Ver no visor')!;
+  await act(async () => { viewBtn.props.onPress(); });
+  expect(mockMutate).toHaveBeenCalledWith('cameras', { action: 'view', id: 'cam-1' }, expect.any(Function));
+
+  const addBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Nova câmera HTTP')!;
+  act(() => { addBtn.props.onPress(); });
+  const nameInput = component!.root.findByProps({ accessibilityLabel: 'Nome da câmera' });
+  const urlInput = component!.root.findByProps({ accessibilityLabel: 'URL HTTP JPEG' });
+  act(() => {
+    nameInput.props.onChangeText('Garagem');
+    urlInput.props.onChangeText('http://192.168.1.99/snapshot.jpg');
+  });
+  const saveBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Salvar câmera')!;
+  await act(async () => { saveBtn.props.onPress(); });
+  expect(mockMutate).toHaveBeenCalledWith(
+    'cameras',
+    { action: 'upsert', id: 'mob-garagem', name: 'Garagem', snapshot_url: 'http://192.168.1.99/snapshot.jpg', mode: 'DIRECT', sentinel: false },
+    expect.any(Function),
+  );
+});
+
+test('MeshScreen descobre colegas LAN e envia ações Multi-Ciborgue sem emojis', async () => {
+  mockConnection = { host: '192.168.1.50', online: true, syncing: false, ready: true, error: '', busy: false };
+  robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 3, capabilities: { emotions: null, mesh: true } };
+  mockMutate.mockResolvedValue({ ok: true, message: 'Enviado', peers: [] });
+
+  await act(async () => { component = create(<FeedbackProvider><MeshScreen /></FeedbackProvider>); });
+  const text = collectText(component!.toJSON());
+  expect(text).toContain('Ciborgue Quarto');
+  expect(/\p{Extended_Pictographic}/u.test(text)).toBe(false);
+
+  const discoverBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Buscar colegas')!;
+  await act(async () => { discoverBtn.props.onPress(); });
+  expect(mockMutate).toHaveBeenCalledWith('mesh', { action: 'discover' }, expect.any(Function), 12000);
+
+  const intercomInput = component!.root.findByProps({ accessibilityLabel: 'Recado para exibir e falar no alvo' });
+  act(() => { intercomInput.props.onChangeText('Hora do café'); });
+  const sendBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Enviar recado')!;
+  await act(async () => { sendBtn.props.onPress(); });
+  expect(mockMutate).toHaveBeenCalledWith('mesh', { action: 'intercom', target: '*', message: 'Hora do café' }, expect.any(Function), 12000);
+
+  const rpsBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Pedra-Papel-Tesoura')!;
+  await act(async () => { rpsBtn.props.onPress(); });
+  expect(mockMutate).toHaveBeenCalledWith('mesh', { action: 'choreo', target: '*', mode: 'rps_game' }, expect.any(Function), 12000);
+});
+
+test('Paridades: Tarefas no visor, fase do Pomodoro e aviso de áudio físico', async () => {
+  mockConnection = { host: '192.168.1.50', online: true, syncing: false, ready: true, error: '', busy: false };
+  robotStatus = { state: 'IDLE', emotion: 'NEUTRAL', revision: 3, capabilities: { emotions: null }, sfxPhysical: false };
+
+  await act(async () => { component = create(<FeedbackProvider><Memory /></FeedbackProvider>); });
+  const cardBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Mostrar tarefas no visor')!;
+  await act(async () => { cardBtn.props.onPress(); });
+  expect(sendCommand).toHaveBeenCalledWith('command', { cmd: 'CMD:TASKS_CARD' });
+
+  mockTelemetry = { data: { pomo: true, pomoPhase: 'FOCUS', pomoRemaining: 1200, pomoTotal: 1500, goal: 'Leitura' }, receivedAt: Date.now() };
+  await act(async () => { component!.update(<FeedbackProvider><Time /></FeedbackProvider>); });
+  const timeText = collectText(component!.toJSON());
+  expect(timeText).toContain('Foco');
+  expect(timeText).toContain('00:25:00');
+
+  await act(async () => { component!.update(<FeedbackProvider><AudioControls /></FeedbackProvider>); });
+  expect(collectText(component!.toJSON())).toContain('ENABLE_PHYSICAL_AUDIO = 0');
 });
 

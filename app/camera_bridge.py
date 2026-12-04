@@ -4,9 +4,11 @@ import base64
 import io
 import json
 import socket
+import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -15,9 +17,270 @@ import requests
 from PIL import Image, ImageChops, ImageOps
 from requests.auth import HTTPBasicAuth, HTTPDigestAuth
 
-from app.camera_discovery import capture_rtsp_frame_ffmpeg, probe_camera_protocol
+from app.camera_discovery import (
+    list_local_webcams,
+    probe_camera_protocol,
+    render_test_pattern_jpeg,
+)
 from app.logging_service import get_logger
 from app.secure_store import SecureLocalStore
+
+
+def extract_mjpeg_frames(buf: bytearray) -> list[bytes]:
+    """Extrai quadros JPEG completos (0xFFD8..0xFFD9) de um buffer continuo MJPEG."""
+    frames: list[bytes] = []
+    while True:
+        soi = buf.find(b"\xff\xd8")
+        if soi < 0:
+            if len(buf) > 262144:
+                buf.clear()
+            break
+        if soi > 0:
+            del buf[:soi]
+        eoi = buf.find(b"\xff\xd9", 2)
+        if eoi < 0:
+            if len(buf) > 524288:
+                buf.clear()
+            break
+        frames.append(bytes(buf[: eoi + 2]))
+        del buf[: eoi + 2]
+    return frames
+
+
+class _ContinuousCameraWorker:
+    """Worker continuo em background com ffmpeg MJPEG e desligamento automatico por ociosidade."""
+
+    def __init__(
+        self,
+        cam_id: str,
+        source_url: str,
+        source_kind: str,
+        transport: str = "tcp",
+        idle_timeout_s: float = 20.0,
+    ):
+        self.cam_id = cam_id
+        self.source_url = source_url
+        self.source_kind = source_kind
+        self.transport = "udp" if str(transport).lower() == "udp" else "tcp"
+        self.idle_timeout_s = idle_timeout_s
+
+        self._lock = threading.Lock()
+        self._frame_event = threading.Event()
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen | None = None
+
+        self.latest_frame: bytes | None = None
+        self.latest_ts: float = 0.0
+        self.last_touch_ts: float = time.monotonic()
+        self.last_error: str = ""
+
+    def touch(self):
+        with self._lock:
+            self.last_touch_ts = time.monotonic()
+            need_start = not self._running
+        if need_start:
+            self.start()
+
+    def is_idle_expired(self, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            return self._running and (now - self.last_touch_ts) > self.idle_timeout_s
+
+    def get_recent_frame(self, max_age_s: float = 4.0) -> bytes | None:
+        with self._lock:
+            if self.latest_frame and (time.monotonic() - self.latest_ts) <= max_age_s:
+                return self.latest_frame
+        return None
+
+    def wait_for_frame(self, timeout_s: float = 4.5) -> bytes | None:
+        existing = self.get_recent_frame(max_age_s=4.0)
+        if existing:
+            return existing
+        self._frame_event.wait(timeout=timeout_s)
+        return self.get_recent_frame(max_age_s=6.0)
+
+    def start(self):
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self.last_touch_ts = time.monotonic()
+            self._thread = threading.Thread(target=self._run_loop, daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.6)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        self._frame_event.set()
+
+    def _build_cmd(self, transport: str) -> list[str]:
+        if self.source_kind == "webcam":
+            dev_name = self.source_url[len("webcam://"):].strip()
+            return [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "dshow",
+                "-i",
+                f"video={dev_name}",
+                "-r",
+                "2",
+                "-vf",
+                "scale=296:240:force_original_aspect_ratio=increase,crop=296:240",
+                "-q:v",
+                "6",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-analyzeduration",
+            "1000000",
+            "-probesize",
+            "1000000",
+            "-rtsp_transport",
+            transport,
+            "-i",
+            self.source_url,
+            "-r",
+            "2",
+            "-vf",
+            "scale=296:240:force_original_aspect_ratio=increase,crop=296:240",
+            "-q:v",
+            "6",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]
+
+    def _run_loop(self):
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        tried_udp_fallback = False
+        cur_transport = self.transport
+
+        while True:
+            with self._lock:
+                if not self._running or (time.monotonic() - self.last_touch_ts) > self.idle_timeout_s:
+                    self._running = False
+                    break
+
+            got_frame_this_run = False
+            proc: subprocess.Popen | None = None
+            err_lines: deque[str] = deque(maxlen=4)
+
+            try:
+                proc = subprocess.Popen(
+                    self._build_cmd(cur_transport),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    creationflags=creationflags,
+                )
+                with self._lock:
+                    if not self._running:
+                        proc.terminate()
+                        break
+                    self._proc = proc
+
+                def _drain_stderr(p=proc, sink=err_lines):
+                    if p.stderr is None:
+                        return
+                    try:
+                        for raw_line in iter(p.stderr.readline, b""):
+                            txt = raw_line.decode("utf-8", errors="ignore").strip()
+                            if txt:
+                                sink.append(txt)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_drain_stderr, daemon=True).start()
+
+                buf = bytearray()
+                while True:
+                    with self._lock:
+                        if not self._running or (time.monotonic() - self.last_touch_ts) > self.idle_timeout_s:
+                            break
+                    if proc.stdout is None:
+                        break
+                    chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    for frame in extract_mjpeg_frames(buf):
+                        if len(frame) > 200:
+                            got_frame_this_run = True
+                            with self._lock:
+                                self.latest_frame = frame
+                                self.latest_ts = time.monotonic()
+                                self.last_error = ""
+                            self._frame_event.set()
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = str(exc)
+            finally:
+                with self._lock:
+                    self._proc = None
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
+
+            if not got_frame_this_run:
+                err_txt = " | ".join(err_lines) if err_lines else "Stream RTSP/Webcam nao retornou frames"
+                with self._lock:
+                    self.last_error = err_txt
+                if self.source_kind == "rtsp" and cur_transport == "tcp" and not tried_udp_fallback:
+                    tried_udp_fallback = True
+                    cur_transport = "udp"
+                    continue
+
+            with self._lock:
+                if not self._running or (time.monotonic() - self.last_touch_ts) > self.idle_timeout_s:
+                    self._running = False
+                    break
+
+            time.sleep(1.0)
 
 
 def resize_jpeg_for_tft(raw_bytes: bytes, size: tuple[int, int] = (296, 240), quality: int = 74) -> bytes:
@@ -93,6 +356,9 @@ class CameraBridgeService:
         self._cameras: list[dict[str, Any]] = self.store.get_cameras()
         self._events: list[dict[str, Any]] = []
         self._frame_cache: dict[str, tuple[float, bytes]] = {}
+        self._workers: dict[str, _ContinuousCameraWorker] = {}
+        self._last_error: dict[str, tuple[str, str]] = {}
+        self._last_err_log_ts: dict[str, float] = {}
         self._prev_sentinel_frame: dict[str, bytes] = {}
         self._last_alert_ts: dict[str, float] = {}
         self._last_vision_ts: dict[str, float] = {}
@@ -119,6 +385,7 @@ class CameraBridgeService:
 
     def stop(self):
         self._running = False
+        self._stop_all_workers()
         if self._httpd:
             try:
                 self._httpd.shutdown()
@@ -126,6 +393,44 @@ class CameraBridgeService:
             except Exception:
                 pass
             self._httpd = None
+
+    def _stop_worker(self, cam_id: str):
+        with self._lock:
+            worker = self._workers.pop(cam_id, None)
+        if worker is not None:
+            worker.stop()
+
+    def _stop_all_workers(self):
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+        for worker in workers:
+            worker.stop()
+
+    def _reap_idle_workers(self):
+        now = time.monotonic()
+        expired: list[tuple[str, _ContinuousCameraWorker]] = []
+        with self._lock:
+            for cid, worker in list(self._workers.items()):
+                if worker.is_idle_expired(now):
+                    expired.append((cid, self._workers.pop(cid)))
+        for _cid, worker in expired:
+            worker.stop()
+
+    def _record_error(self, cam_id: str, code: str, message: str):
+        self._last_error[cam_id] = (code, message)
+        now = time.monotonic()
+        if (now - self._last_err_log_ts.get(cam_id, 0.0)) >= 30.0:
+            self._last_err_log_ts[cam_id] = now
+            self.logger.warning(
+                "camera_bridge",
+                "capture_error",
+                message,
+                meta={"cam_id": cam_id, "code": code},
+            )
+
+    def get_last_error(self, cam_id: str) -> tuple[str, str]:
+        return self._last_error.get(cam_id, ("CAPTURE_FAILED", "Nao foi possivel capturar quadro da camera."))
 
     def _start_http_server(self):
         bridge = self
@@ -155,9 +460,12 @@ class CameraBridgeService:
 
                 if parsed.path.startswith("/snapshot/") and parsed.path.endswith(".jpg"):
                     cam_id = parsed.path[len("/snapshot/"):-len(".jpg")].strip("/")
-                    jpg = bridge.capture_snapshot(cam_id)
+                    jpg = bridge.capture_snapshot(cam_id, force_fresh=False, allow_probe=False)
                     if not jpg:
+                        err_code, _ = bridge.get_last_error(cam_id)
                         self.send_response(503)
+                        self.send_header("X-Bridge-Error", err_code or "CAPTURE_FAILED")
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     self.send_response(200)
@@ -215,13 +523,21 @@ class CameraBridgeService:
             "mode": str(cam_data.get("mode", "ESP32_DIRECT_JPEG")).strip(),
             "port_http": int(cam_data.get("port_http", 80) or 80),
             "port_rtsp": int(cam_data.get("port_rtsp", 554) or 554),
+            "rtsp_transport": str(cam_data.get("rtsp_transport", "tcp") or "tcp").strip().lower(),
             "sentinel": bool(cam_data.get("sentinel", False)),
             "patrol_included": bool(cam_data.get("patrol_included", True)),
             "custom_url": str(cam_data.get("custom_url", "")).strip(),
             "resolved_url": str(cam_data.get("resolved_url", "")).strip(),
         }
 
-        if not item["resolved_url"] and item["ip"]:
+        custom_low = item["custom_url"].lower()
+        if custom_low == "test://pattern":
+            item["mode"] = "PC_BRIDGE_TEST"
+            item["resolved_url"] = "test://pattern"
+        elif custom_low.startswith("webcam://"):
+            item["mode"] = "PC_BRIDGE_WEBCAM"
+            item["resolved_url"] = item["custom_url"]
+        elif not item["resolved_url"] and (item["ip"] or item["custom_url"]):
             probe = probe_camera_protocol(
                 ip=item["ip"],
                 username=item["username"],
@@ -233,7 +549,16 @@ class CameraBridgeService:
             if probe.get("ok"):
                 item["mode"] = probe["mode"]
                 item["resolved_url"] = probe["resolved_url"]
+                if probe.get("rtsp_transport"):
+                    item["rtsp_transport"] = probe["rtsp_transport"]
+            else:
+                self._record_error(
+                    cam_id,
+                    str(probe.get("error_code") or "PROBE_FAILED"),
+                    str(probe.get("summary") or "Falha ao validar protocolo da camera."),
+                )
 
+        self._stop_worker(cam_id)
         with self._lock:
             idx = next((i for i, c in enumerate(self._cameras) if c.get("id") == cam_id), -1)
             if idx >= 0:
@@ -247,6 +572,7 @@ class CameraBridgeService:
         return dict(item)
 
     def remove_camera(self, cam_id: str) -> bool:
+        self._stop_worker(cam_id)
         with self._lock:
             before = len(self._cameras)
             self._cameras = [c for c in self._cameras if c.get("id") != cam_id]
@@ -254,6 +580,50 @@ class CameraBridgeService:
             if changed:
                 self.store.save_cameras(self._cameras)
         return changed
+
+    def add_local_test_or_webcam(self) -> tuple[dict[str, Any], str]:
+        """Cadastra a webcam local (se conectada) ou uma Camera de Teste 296x240 na Bridge."""
+        webcams = list_local_webcams()
+        if webcams:
+            dev = webcams[0]
+            saved = self.upsert_camera({
+                "id": "local-webcam",
+                "name": f"Webcam ({dev[:18]})",
+                "mode": "PC_BRIDGE_WEBCAM",
+                "custom_url": f"webcam://{dev}",
+                "resolved_url": f"webcam://{dev}",
+            })
+            return saved, f"Webcam local '{dev}' adicionada na Bridge 296x240."
+
+        saved = self.upsert_camera({
+            "id": "local-test",
+            "name": "Teste Local 296x240",
+            "mode": "PC_BRIDGE_TEST",
+            "custom_url": "test://pattern",
+            "resolved_url": "test://pattern",
+        })
+        return saved, "Camera de Teste Local 296x240 adicionada (nenhuma webcam fisica detectada)."
+
+    def warm_camera(self, cam_id: str):
+        cam = self.get_camera(cam_id)
+        if not cam:
+            return
+        url = str(cam.get("resolved_url") or cam.get("custom_url") or "").strip()
+        low = url.lower()
+        if low.startswith("rtsp://") or low.startswith("webcam://"):
+            self._get_or_start_worker(cam_id, url, str(cam.get("rtsp_transport") or "tcp"))
+
+    def _get_or_start_worker(self, cam_id: str, url: str, transport: str) -> _ContinuousCameraWorker:
+        kind = "webcam" if url.lower().startswith("webcam://") else "rtsp"
+        with self._lock:
+            worker = self._workers.get(cam_id)
+            if worker is None or worker.source_url != url:
+                if worker is not None:
+                    worker.stop()
+                worker = _ContinuousCameraWorker(cam_id, url, kind, transport=transport)
+                self._workers[cam_id] = worker
+        worker.touch()
+        return worker
 
     def export_esp_profiles(self) -> list[dict[str, Any]]:
         """Prepara perfis enxutos para o ESP32-S3 (HTTP direto quando possivel, senao Bridge URL)."""
@@ -275,62 +645,125 @@ class CameraBridgeService:
                 })
         return profiles
 
-    def capture_snapshot(self, cam_id: str, force_fresh: bool = False) -> bytes | None:
+    def capture_snapshot(self, cam_id: str, force_fresh: bool = False, allow_probe: bool = True) -> bytes | None:
         cam = self.get_camera(cam_id)
         if not cam:
+            self._record_error(cam_id, "CAM_NOT_FOUND", "Camera nao cadastrada.")
             return None
+
+        url = str(cam.get("resolved_url") or cam.get("custom_url") or "").strip()
+        if url.lower() == "test://pattern":
+            t0 = time.monotonic()
+            tft_jpg = render_test_pattern_jpeg(cam.get("name", "Teste Local 296x240"))
+            self._last_error.pop(cam_id, None)
+            self._frame_cache[cam_id] = (time.monotonic(), tft_jpg)
+            if self.on_frame_ready:
+                try:
+                    self.on_frame_ready(cam_id, tft_jpg)
+                except Exception:
+                    pass
+            self.logger.debug(
+                "camera_bridge",
+                "capture_snapshot",
+                "Quadro de teste 296x240 gerado",
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                meta={"cam_id": cam_id, "bytes": len(tft_jpg)},
+            )
+            return tft_jpg
 
         if not force_fresh:
             cached = self._frame_cache.get(cam_id)
-            if cached and (time.monotonic() - cached[0]) < 0.45:
+            if cached and (time.monotonic() - cached[0]) < 0.8:
                 return cached[1]
 
         t0 = time.monotonic()
-        url = str(cam.get("resolved_url") or cam.get("custom_url") or "").strip()
         raw_jpg: bytes | None = None
 
-        if not url and cam.get("ip"):
-            probe = probe_camera_protocol(
-                ip=cam["ip"],
-                username=cam.get("username", ""),
-                password=cam.get("password", ""),
-                port_http=int(cam.get("port_http", 80)),
-                port_rtsp=int(cam.get("port_rtsp", 554)),
-            )
-            if probe.get("ok"):
-                url = probe["resolved_url"]
-                raw_jpg = probe["snapshot_bytes"]
-                with self._lock:
-                    for c in self._cameras:
-                        if c.get("id") == cam_id:
-                            c["mode"] = probe["mode"]
-                            c["resolved_url"] = url
-                    self.store.save_cameras(self._cameras)
+        if not url:
+            if not allow_probe:
+                if cam_id not in self._last_error:
+                    self._record_error(
+                        cam_id,
+                        "NO_RESOLVED_URL",
+                        "Camera sem URL validada. Clique em 'Testar Protocolo' e salve antes de enviar ao visor.",
+                    )
+                else:
+                    code, msg = self._last_error[cam_id]
+                    self._record_error(cam_id, code, msg)
+                return None
+
+            if cam.get("ip") or cam.get("custom_url"):
+                probe = probe_camera_protocol(
+                    ip=cam.get("ip", ""),
+                    username=cam.get("username", ""),
+                    password=cam.get("password", ""),
+                    port_http=int(cam.get("port_http", 80)),
+                    port_rtsp=int(cam.get("port_rtsp", 554)),
+                    custom_url=cam.get("custom_url", ""),
+                )
+                if probe.get("ok"):
+                    url = probe["resolved_url"]
+                    raw_jpg = probe["snapshot_bytes"]
+                    with self._lock:
+                        for c in self._cameras:
+                            if c.get("id") == cam_id:
+                                c["mode"] = probe["mode"]
+                                c["resolved_url"] = url
+                                if probe.get("rtsp_transport"):
+                                    c["rtsp_transport"] = probe["rtsp_transport"]
+                        self.store.save_cameras(self._cameras)
+                else:
+                    self._record_error(
+                        cam_id,
+                        str(probe.get("error_code") or "PROBE_FAILED"),
+                        str(probe.get("summary") or "Falha ao validar protocolo da camera."),
+                    )
+                    return None
 
         if raw_jpg is None and url:
-            if url.lower().startswith("rtsp://"):
-                raw_jpg = capture_rtsp_frame_ffmpeg(url, timeout=5.0)
+            low = url.lower()
+            if low.startswith("rtsp://") or low.startswith("webcam://"):
+                worker = self._get_or_start_worker(cam_id, url, str(cam.get("rtsp_transport") or "tcp"))
+                if not force_fresh:
+                    raw_jpg = worker.get_recent_frame(max_age_s=4.0)
+                if raw_jpg is None:
+                    raw_jpg = worker.wait_for_frame(timeout_s=4.5)
+                if raw_jpg is None:
+                    self._record_error(
+                        cam_id,
+                        "FFMPEG_TIMEOUT",
+                        worker.last_error or "Sem quadro disponivel no stream RTSP/Webcam.",
+                    )
+                    return None
             else:
                 user = cam.get("username", "")
                 pw = cam.get("password", "")
+                last_http_err = "Falha de conexao HTTP com a camera."
                 for auth in ([HTTPBasicAuth(user, pw), HTTPDigestAuth(user, pw)] if user else [None]):
                     try:
                         resp = requests.get(url, auth=auth, timeout=2.2)
                         if resp.status_code == 200 and resp.content[:3] == b"\xff\xd8\xff":
                             raw_jpg = resp.content
                             break
-                    except Exception:
+                        last_http_err = f"HTTP {resp.status_code} ao buscar snapshot da camera."
+                    except Exception as exc:
+                        last_http_err = f"Erro HTTP ao buscar snapshot: {exc}"
                         continue
+                if raw_jpg is None:
+                    self._record_error(cam_id, "CAM_UNREACHABLE", last_http_err)
+                    return None
 
         if not raw_jpg:
+            self._record_error(cam_id, "CAPTURE_FAILED", "Nenhum quadro capturado.")
             return None
 
         try:
             tft_jpg = resize_jpeg_for_tft(raw_jpg, (296, 240))
         except Exception as exc:
-            self.logger.warning("camera_bridge", "resize_jpeg", f"Erro ao redimensionar frame: {exc}", meta={"cam_id": cam_id})
+            self._record_error(cam_id, "JPEG_RESIZE_ERR", f"Erro ao redimensionar frame: {exc}")
             return None
 
+        self._last_error.pop(cam_id, None)
         self._frame_cache[cam_id] = (time.monotonic(), tft_jpg)
         dur = (time.monotonic() - t0) * 1000.0
         self.logger.debug("camera_bridge", "capture_snapshot", "Snapshot capturado", duration_ms=dur, meta={"cam_id": cam_id, "bytes": len(tft_jpg)})
@@ -415,6 +848,7 @@ class CameraBridgeService:
 
     def _background_loop(self):
         while self._running:
+            self._reap_idle_workers()
             now = time.monotonic()
             if self.sentinel_enabled:
                 for cam in self.list_cameras():
@@ -423,7 +857,7 @@ class CameraBridgeService:
                     if not cam.get("sentinel"):
                         continue
                     cid = cam["id"]
-                    jpg = self.capture_snapshot(cid, force_fresh=True)
+                    jpg = self.capture_snapshot(cid, force_fresh=True, allow_probe=False)
                     if not jpg:
                         continue
                     prev = self._prev_sentinel_frame.get(cid)
@@ -447,7 +881,7 @@ class CameraBridgeService:
                     self._last_patrol_ts = now
                     cam = cams[self._patrol_idx % len(cams)]
                     self._patrol_idx += 1
-                    jpg = self.capture_snapshot(cam["id"], force_fresh=True)
+                    jpg = self.capture_snapshot(cam["id"], force_fresh=True, allow_probe=False)
                     if jpg and self.on_patrol_switch:
                         try:
                             self.on_patrol_switch(cam, jpg)

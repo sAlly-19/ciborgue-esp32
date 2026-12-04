@@ -81,7 +81,7 @@ class AssistantPage(QWidget):
         row_t.addWidget(btn_done_t)
 
         btn_show_t = QPushButton("Ver Card no Visor")
-        btn_show_t.clicked.connect(lambda: self.trigger_widget({"type": "TASKS"}))
+        btn_show_t.clicked.connect(self._on_show_tasks_card)
         row_t.addWidget(btn_show_t)
         t_lay.addLayout(row_t)
         self.tabs.addTab(tab_tasks, "Tarefas NVS")
@@ -234,6 +234,10 @@ class AssistantPage(QWidget):
         if txt:
             self.inp_task.clear()
             self.send_serial(f"CMD:TASK_ADD={txt}")
+
+    def _on_show_tasks_card(self):
+        self.send_serial("CMD:TASKS_CARD")
+        self.trigger_widget({"type": "TASKS"})
 
     def _on_done_task(self):
         item = self.list_tasks.currentItem()

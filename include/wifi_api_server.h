@@ -22,6 +22,8 @@
 #include "power_manager.h"
 #include "personality_manager.h"
 #include "alarm_manager.h"
+#include "camera_manager.h"
+#include "mesh_manager.h"
 
 extern void processSerialCommand(String cmd);
 extern void setRobotState(RobotState newState);
@@ -117,6 +119,8 @@ private:
     PowerManager& power;
     PersonalityManager& personality;
     AlarmManager& alarms;
+    CameraManager& cameras;
+    MeshManager& mesh;
     volatile RobotState& currentState;
     FaceEmotion& currentEmotion;
     RobotTimer& activeTimer;
@@ -138,6 +142,9 @@ private:
         capabilities["display"] = display.isPhysicalDisplayReady();
         capabilities["lip_sync"] = true;
         capabilities["memory_proposals"] = true;
+        capabilities["cameras"] = true;
+        capabilities["camera_upsert"] = true;
+        capabilities["mesh"] = true;
         if (display.isPhysicalDisplayReady()) writeDisplayState(doc["display"].to<JsonObject>());
         JsonArray emotions = capabilities["emotions"].to<JsonArray>();
         for (int i = EMO_NEUTRAL; i < EMO_COUNT; ++i) {
@@ -176,9 +183,11 @@ private:
             doc["timer_label"]   = "";
         }
 
-        doc["pomo_active"] = pomodoro.isActive();
-        doc["pomo_rem_s"]  = pomodoro.getRemainingSec();
-        doc["pomo_goal"]   = pomodoro.getGoal();
+        doc["pomo_active"]  = pomodoro.isActive();
+        doc["pomo_phase"]   = (pomodoro.getPhase() == POMO_FOCUS) ? "FOCUS" : ((pomodoro.getPhase() == POMO_BREAK) ? "BREAK" : "INACTIVE");
+        doc["pomo_rem_s"]   = pomodoro.getRemainingSec();
+        doc["pomo_total_s"] = pomodoro.getTotalPhaseSec();
+        doc["pomo_goal"]    = pomodoro.getGoal();
 
         doc["net_mode"]      = netModeToString(nvs.getNetMode());
         doc["portal_active"] = portal.isActive();
@@ -191,6 +200,15 @@ private:
         doc["sfx_idle"]      = nvs.isSfxIdleEnabled();
         doc["fast_path"]     = nvs.isFastPathEnabled();
         doc["tft_brightness"] = nvs.getTftBrightness();
+        doc["ble_enabled"]   = nvs.isBleEnabled();
+        doc["device_id"]     = nvs.getDeviceId();
+        doc["device_name"]   = nvs.getDeviceName();
+        doc["device_room"]   = nvs.getDeviceRoom();
+        doc["mesh_peers"]    = mesh.getPeerCount();
+        doc["cam_active"]    = cameras.isViewing();
+        doc["cam_id"]        = cameras.getActiveCameraId();
+        doc["cam_sentinel"]  = cameras.isSentinelEnabled();
+        doc["cam_patrol"]    = cameras.isPatrolEnabled();
 
         const PetState& ps = personality.getState();
         doc["desk_clock"]    = display.isDeskClockActive();
@@ -522,6 +540,21 @@ private:
             if (req["tft_brightness"].is<uint8_t>()) {
                 power.setDisplayBrightness(req["tft_brightness"].as<uint8_t>());
             }
+            if (req["device_name"].is<const char*>() || req["device_room"].is<const char*>()) {
+                String devName = req["device_name"].is<const char*>() ? req["device_name"].as<String>() : nvs.getDeviceName();
+                String devRoom = req["device_room"].is<const char*>() ? req["device_room"].as<String>() : nvs.getDeviceRoom();
+                devName.trim();
+                devRoom.trim();
+                if (devName.length() > 0) {
+                    nvs.saveIdentity(devName, devRoom.length() > 0 ? devRoom : String("LAN"));
+                    mesh.broadcastHello();
+                }
+            }
+            if (req["mesh_key"].is<const char*>()) {
+                String mk = req["mesh_key"].as<String>();
+                mk.trim();
+                nvs.saveMeshKey(mk);
+            }
             power.registerActivity();
             sendTelemetryPacket();
             server.send(200, "application/json", buildStatusJson());
@@ -670,17 +703,133 @@ private:
             brain.clearHistory();
             server.send(200, "application/json", "{\"ok\":true,\"message\":\"Historico limpo\"}");
         });
+
+        server.on("/api/mesh", HTTP_GET, [this]() {
+            addCorsHeaders();
+            JsonDocument res;
+            res["ok"] = true;
+            res["device_id"] = nvs.getDeviceId();
+            res["device_name"] = nvs.getDeviceName();
+            res["device_room"] = nvs.getDeviceRoom();
+            res["peers"] = serialized(mesh.getPeersJson());
+            String out;
+            serializeJson(res, out);
+            server.send(200, "application/json", out);
+        });
+
+        server.on("/api/mesh", HTTP_POST, [this]() {
+            addCorsHeaders();
+            power.registerActivity();
+            JsonDocument req;
+            if (deserializeJson(req, server.arg("plain"))) {
+                server.send(400, "application/json", "{\"ok\":false,\"error\":\"JSON invalido\"}");
+                return;
+            }
+            bool ok = true;
+            String msg = mesh.handleApiAction(req.as<JsonObjectConst>(), ok);
+            JsonDocument res;
+            res["ok"] = ok;
+            res["message"] = msg;
+            res["peers"] = serialized(mesh.getPeersJson());
+            String out;
+            serializeJson(res, out);
+            server.send(200, "application/json", out);
+        });
+
+        server.on("/api/cameras", HTTP_GET, [this]() {
+            addCorsHeaders();
+            server.send(200, "application/json", cameras.getStatusJson());
+        });
+
+        server.on("/api/cameras", HTTP_POST, [this]() {
+            addCorsHeaders();
+            power.registerActivity();
+            JsonDocument req;
+            if (deserializeJson(req, server.arg("plain"))) {
+                server.send(400, "application/json", "{\"ok\":false,\"error\":\"JSON invalido\"}");
+                return;
+            }
+            String action = req["action"] | "";
+            action.toLowerCase();
+            action.trim();
+
+            if (action == "sync") {
+                if (req["cameras"].is<JsonArrayConst>()) {
+                    cameras.syncProfiles(req["cameras"].as<JsonArrayConst>());
+                }
+            } else if (action == "upsert") {
+                String id = req["id"] | "";
+                String name = req["name"] | "";
+                String snapUrl = req["snapshot_url"] | "";
+                String mode = req["mode"] | "DIRECT";
+                bool sentinel = req["sentinel"] | false;
+                String err;
+                if (!cameras.upsertProfile(id, name, snapUrl, mode, sentinel, err)) {
+                    JsonDocument res;
+                    res["ok"] = false;
+                    res["error"] = err;
+                    String out;
+                    serializeJson(res, out);
+                    server.send(400, "application/json", out);
+                    return;
+                }
+            } else if (action == "remove") {
+                String id = req["id"] | "";
+                String err;
+                if (!cameras.removeProfile(id, err)) {
+                    JsonDocument res;
+                    res["ok"] = false;
+                    res["error"] = err;
+                    String out;
+                    serializeJson(res, out);
+                    server.send(400, "application/json", out);
+                    return;
+                }
+            } else if (action == "view") {
+                String target = req["id"].is<const char*>() ? req["id"].as<String>() : (req["name"] | "");
+                cameras.startViewByIdOrName(target, "AO VIVO", "", CAM_VIEW_DEFAULT_TIMEOUT_MS);
+            } else if (action == "stop") {
+                cameras.stopView(true);
+            } else if (action == "sentinel") {
+                bool en = req["enabled"] | false;
+                cameras.setSentinelEnabled(en);
+            } else if (action == "patrol") {
+                bool en = req["enabled"] | false;
+                int intervalS = req["interval_s"] | 10;
+                cameras.setPatrolConfig(en, intervalS);
+            }
+            sendTelemetryPacket();
+            server.send(200, "application/json", cameras.getStatusJson());
+        });
+
+        server.on("/api/cameras/event", HTTP_POST, [this]() {
+            addCorsHeaders();
+            power.registerActivity();
+            JsonDocument req;
+            if (deserializeJson(req, server.arg("plain"))) {
+                server.send(400, "application/json", "{\"ok\":false,\"error\":\"JSON invalido\"}");
+                return;
+            }
+            String camId = req["id"] | "";
+            String camName = req["name"] | "";
+            String summary = req["summary"] | "Movimento detectado";
+            String snapUrl = req["snapshot_url"] | "";
+            cameras.handleAlertEvent(camId, camName, summary, snapUrl);
+            sendTelemetryPacket();
+            server.send(200, "application/json", "{\"ok\":true}");
+        });
     }
 
 public:
     WifiApiServer(NvsConfigManager& n, LedController& l, DisplayHAL& d, MemoryManager& mem,
                   PomodoroManager& pomo, TouchHeadSensor& touch, ToolsController& t,
                   GeminiBrain& b, SfxSynth& s, CaptivePortalManager& cp, PowerManager& pw,
-                  PersonalityManager& pm, AlarmManager& am,
+                  PersonalityManager& pm, AlarmManager& am, CameraManager& cam, MeshManager& msh,
                   volatile RobotState& st, FaceEmotion& emo, RobotTimer& tmr)
         : server(80), nvs(n), led(l), display(d), memory(mem), pomodoro(pomo),
           touchSensor(touch), tools(t), brain(b), sfx(s), portal(cp), power(pw),
-          personality(pm), alarms(am), currentState(st), currentEmotion(emo), activeTimer(tmr) {}
+          personality(pm), alarms(am), cameras(cam), mesh(msh),
+          currentState(st), currentEmotion(emo), activeTimer(tmr) {}
 
     void ensureHttpStarted() {
         if (!routesRegistered) {

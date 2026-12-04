@@ -18,6 +18,8 @@
 #include "captive_portal.h"
 #include "personality_manager.h"
 #include "alarm_manager.h"
+#include "camera_manager.h"
+#include "mesh_manager.h"
 
 extern void setDeskClockMode(bool active);
 extern void setRobotEmotion(FaceEmotion emotion);
@@ -35,6 +37,8 @@ private:
     CaptivePortalManager& portal;
     PersonalityManager& personality;
     AlarmManager& alarms;
+    CameraManager& cameras;
+    MeshManager& mesh;
     FaceEmotion& currentEmotion;
     RobotTimer& activeTimer;
 
@@ -87,10 +91,10 @@ private:
 public:
     ToolsController(LedController& l, DisplayHAL& d, NvsConfigManager& n, MemoryManager& mem,
                     PomodoroManager& pomo, SfxSynth& s, PowerManager& pw, CaptivePortalManager& cp,
-                    PersonalityManager& pm, AlarmManager& am,
+                    PersonalityManager& pm, AlarmManager& am, CameraManager& cam, MeshManager& msh,
                     FaceEmotion& emo, RobotTimer& tmr)
         : led(l), display(d), nvs(n), memory(mem), pomodoro(pomo),
-          sfx(s), power(pw), portal(cp), personality(pm), alarms(am),
+          sfx(s), power(pw), portal(cp), personality(pm), alarms(am), cameras(cam), mesh(msh),
           currentEmotion(emo), activeTimer(tmr) {}
 
     void syncTasksToDisplay() const {
@@ -476,6 +480,88 @@ public:
         return "Portal Cativo aberto na rede Ciborgue-Setup (192.168.4.1).";
     }
 
+    String toolControlarCameras(const String& acao, const String& camera = "", int intervalo = 10) {
+        String act = acao;
+        act.toLowerCase();
+        act.trim();
+
+        if (act == "fechar" || act == "parar" || act == "stop" || act == "sair") {
+            cameras.stopView(true);
+            return "Visor da camera fechado.";
+        }
+        if (act == "listar" || act == "list") {
+            return cameras.listCamerasSummary();
+        }
+        if (act == "sentinela_on" || act == "sentinela") {
+            cameras.setSentinelEnabled(true);
+            return "Modo Sentinela das cameras ativado.";
+        }
+        if (act == "sentinela_off") {
+            cameras.setSentinelEnabled(false);
+            return "Modo Sentinela das cameras desativado.";
+        }
+        if (act == "ronda_on" || act == "ronda") {
+            cameras.setPatrolConfig(true, intervalo);
+            return String("Ronda automatica de cameras ativada a cada ") + String(cameras.getPatrolInterval()) + " segundos.";
+        }
+        if (act == "ronda_off") {
+            cameras.setPatrolConfig(false, intervalo);
+            return "Ronda automatica de cameras desativada.";
+        }
+
+        String matchedName;
+        if (cameras.startViewByIdOrName(camera, "AO VIVO", "", CAM_VIEW_DEFAULT_TIMEOUT_MS, &matchedName)) {
+            return String("Abrindo camera ") + matchedName + " no visor 296x240.";
+        }
+        return cameras.getProfileCount() == 0
+            ? String("Nenhuma camera Wi-Fi sincronizada ainda. Cadastre na Bancada primeiro.")
+            : String("Nao encontrei nenhuma camera chamada '") + camera + "'.";
+    }
+
+    String toolRedeCiborgues(const String& acao, const String& alvo = "*", const String& mensagem = "") {
+        String act = acao;
+        act.toLowerCase();
+        act.trim();
+        String target = alvo;
+        target.trim();
+        if (target.length() == 0) target = "*";
+
+        JsonDocument reqDoc;
+        if (act == "buscar" || act == "descobrir" || act == "discover") {
+            reqDoc["action"] = "discover";
+        } else if (act == "recado" || act == "intercom" || act == "mensagem") {
+            reqDoc["action"] = "intercom";
+            reqDoc["target"] = target;
+            reqDoc["message"] = mensagem.length() > 0 ? mensagem : String("Oi da bancada!");
+        } else if (act == "emocao" || act == "contagio") {
+            reqDoc["action"] = "emotion";
+            reqDoc["target"] = target;
+            reqDoc["emotion"] = mensagem.length() > 0 ? mensagem : String("HAPPY");
+        } else if (act == "onda_rgb" || act == "wave_rgb" || act == "olhar" || act == "eye_pass" || act == "jogo" || act == "rps_game") {
+            reqDoc["action"] = "choreo";
+            reqDoc["target"] = target;
+            if (act == "olhar" || act == "eye_pass") reqDoc["mode"] = "eye_pass";
+            else if (act == "jogo" || act == "rps_game") reqDoc["mode"] = "rps_game";
+            else reqDoc["mode"] = "wave_rgb";
+        } else if (act == "pomodoro_squad" || act == "silenciar_squad") {
+            reqDoc["action"] = "squad_sync";
+            reqDoc["target"] = target;
+            reqDoc["kind"] = (act == "silenciar_squad") ? "alarm_stop" : "pomo_start";
+            reqDoc["focus"] = 25;
+            reqDoc["break"] = 5;
+        } else if (act == "dialogo" || act == "dialog") {
+            reqDoc["action"] = "dialog";
+            reqDoc["target"] = target;
+            reqDoc["topic"] = mensagem.length() > 0 ? mensagem : String("como esta o dia hoje");
+            reqDoc["max_turns"] = MESH_MAX_DIALOG_TURNS;
+        } else {
+            reqDoc["action"] = "discover";
+        }
+
+        bool ok = false;
+        return mesh.handleApiAction(reqDoc.as<JsonObjectConst>(), ok);
+    }
+
     String executeToolCall(const String& fnName, JsonObjectConst args) {
         Serial.printf("EVT:LOG=Executando Tool C++ no ESP32: %s\n", fnName.c_str());
 
@@ -538,6 +624,16 @@ public:
             return toolModoRelogio(acao);
         } else if (fnName == "ver_humor_robo") {
             return toolVerHumor();
+        } else if (fnName == "controlar_cameras") {
+            String acao = args["acao"] | "ver";
+            String cam = args["camera"] | "";
+            int interv = args["intervalo"] | 10;
+            return toolControlarCameras(acao, cam, interv);
+        } else if (fnName == "rede_ciborgues") {
+            String acao = args["acao"] | "buscar";
+            String alvo = args["alvo"] | "*";
+            String msg = args["mensagem"] | "";
+            return toolRedeCiborgues(acao, alvo, msg);
         }
         return "Ferramenta desconhecida: " + fnName;
     }
@@ -786,6 +882,42 @@ public:
             JsonObject params = fn["parameters"].to<JsonObject>();
             params["type"] = "OBJECT";
             params["properties"].to<JsonObject>();
+        }
+
+        // 17. controlar_cameras
+        {
+            JsonObject fn = decls.add<JsonObject>();
+            fn["name"] = "controlar_cameras";
+            fn["description"] = "Exibe ou fecha cameras Wi-Fi no visor 296x240, lista cameras sincronizadas ou controla Modo Sentinela e Ronda automatica.";
+            JsonObject params = fn["parameters"].to<JsonObject>();
+            params["type"] = "OBJECT";
+            JsonObject props = params["properties"].to<JsonObject>();
+            props["acao"]["type"] = "STRING";
+            props["acao"]["description"] = "Acao: 'ver', 'fechar', 'listar', 'sentinela_on', 'sentinela_off', 'ronda_on' ou 'ronda_off'.";
+            props["camera"]["type"] = "STRING";
+            props["camera"]["description"] = "Nome ou ID da camera (ex: portao, garagem, sala).";
+            props["intervalo"]["type"] = "INTEGER";
+            props["intervalo"]["description"] = "Intervalo em segundos para Ronda automatica (5 a 120).";
+            JsonArray req = params["required"].to<JsonArray>();
+            req.add("acao");
+        }
+
+        // 18. rede_ciborgues
+        {
+            JsonObject fn = decls.add<JsonObject>();
+            fn["name"] = "rede_ciborgues";
+            fn["description"] = "Comunica na rede Multi-Ciborgue LAN (UDP 4211): buscar colegas, mandar recado (intercomunicador), contagio emocional, coreografias, jogo ou dialogo curto.";
+            JsonObject params = fn["parameters"].to<JsonObject>();
+            params["type"] = "OBJECT";
+            JsonObject props = params["properties"].to<JsonObject>();
+            props["acao"]["type"] = "STRING";
+            props["acao"]["description"] = "Acao: 'buscar', 'recado', 'emocao', 'onda_rgb', 'olhar', 'jogo', 'pomodoro_squad', 'silenciar_squad' ou 'dialogo'.";
+            props["alvo"]["type"] = "STRING";
+            props["alvo"]["description"] = "ID do colega alvo ou '*' para todos.";
+            props["mensagem"]["type"] = "STRING";
+            props["mensagem"]["description"] = "Texto do recado, tema do dialogo ou emocao (HAPPY, SURPRISED, LOVE, ANGRY).";
+            JsonArray req = params["required"].to<JsonArray>();
+            req.add("acao");
         }
     }
 };

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { normalizeHost, request } from '../src/api/client.ts';
-import { ack, alarms, chatReply, displaySettings, integer, memories, proposalResolution, reply, status, tasks } from '../src/api/protocol.ts';
+import {
+  ack, alarms, cameraSlugId, cameraStatus, chatReply, displaySettings, httpUrl, integer,
+  memories, meshActionResult, meshState, proposalResolution, reply, status, tasks,
+} from '../src/api/protocol.ts';
 import { knownCommand, lipSyncCommand } from '../src/utils/command.ts';
 import { commitBleSettings, decodeBleSettings, encodeBleSettings } from '../src/api/ble-protocol.ts';
 import { duration } from '../src/utils/format.ts';
@@ -129,4 +132,69 @@ test('trata HTTP, recusa, JSON inválido e timeout', async () => {
     init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
   });
   await assert.rejects(request('http://ciborgue.local', 'status', status, undefined, { timeout: 5 }), /demorou/);
+});
+
+test('decodifica campos novos de status, câmeras, mesh e URLs HTTP diretas', () => {
+  const legacy = status({ ok: true, state: 'IDLE' });
+  assert.equal(legacy.capabilities.cameras, false);
+  assert.equal(legacy.capabilities.cameraUpsert, false);
+  assert.equal(legacy.capabilities.mesh, false);
+  assert.equal(legacy.sfxPhysical, null);
+  assert.equal(legacy.bleEnabled, null);
+
+  const modern = status({
+    ok: true, state: 'IDLE', api_revision: 3,
+    capabilities: { cameras: true, camera_upsert: true, mesh: true },
+    pomo_active: true, pomo_phase: 'FOCUS', pomo_rem_s: 900, pomo_total_s: 1500, pomo_goal: 'Estudo',
+    sfx_physical: false, ble_enabled: true,
+    device_id: 'cib-1', device_name: 'Ciborgue Mesa', device_room: 'Escritorio', mesh_peers: 2,
+    cam_active: true, cam_id: 'cam-1', cam_sentinel: true, cam_patrol: false,
+  });
+  assert.equal(modern.capabilities.cameras, true);
+  assert.equal(modern.capabilities.cameraUpsert, true);
+  assert.equal(modern.capabilities.mesh, true);
+  assert.equal(modern.pomoPhase, 'FOCUS');
+  assert.equal(modern.pomoTotal, 1500);
+  assert.equal(modern.sfxPhysical, false);
+  assert.equal(modern.bleEnabled, true);
+  assert.equal(modern.deviceName, 'Ciborgue Mesa');
+  assert.equal(modern.meshPeers, 2);
+  assert.equal(modern.camActive, true);
+
+  const cams = cameraStatus({
+    ok: true, viewing: true, active_id: 'cam-1', active_name: 'Portão', active_badge: 'AO VIVO',
+    sentinel_enabled: true, patrol_enabled: false, patrol_interval_s: 20, count: 1,
+    cameras: [{ id: 'cam-1', name: 'Portão', mode: 'BRIDGE', sentinel: true, has_url: true }],
+  });
+  assert.equal(cams.viewing, true);
+  assert.equal(cams.patrolIntervalS, 20);
+  assert.equal(cams.cameras[0].name, 'Portão');
+
+  const mState = meshState({
+    ok: true, device_id: 'cib-1', device_name: 'Ciborgue', device_room: 'Sala',
+    peers: [{ id: 'cib-2', name: 'Quarto', room: 'Quarto', ip: '192.168.1.33', state: 'IDLE', emotion: 'HAPPY', rssi: -55 }],
+  });
+  assert.equal(mState.peers[0].rssi, -55);
+  assert.equal(meshActionResult({ ok: true, message: 'Enviado', peers: mState.peers }).message, 'Enviado');
+
+  assert.equal(httpUrl(' http://192.168.1.50/snapshot.jpg '), 'http://192.168.1.50/snapshot.jpg');
+  assert.throws(() => httpUrl('rtsp://192.168.1.50/onvif1'));
+  assert.throws(() => httpUrl('javascript:alert(1)'));
+  assert.equal(cameraSlugId('Portão Garagem!'), 'mob-portao-garagem');
+});
+
+test('propaga mensagens JSON de erro e valida novos comandos CMD', async () => {
+  globalThis.fetch = async () => Response.json({ ok: false, error: 'Limite de 4 cameras atingido.' }, { status: 400 });
+  await assert.rejects(request('http://ciborgue.local', 'cameras', cameraStatus, { action: 'upsert' }), /Limite de 4 cameras/);
+
+  globalThis.fetch = async () => Response.json({ ok: false, message: 'Aguarde 42s antes de iniciar outro dialogo.' });
+  await assert.rejects(request('http://ciborgue.local', 'mesh', meshActionResult, { action: 'dialog' }), /Aguarde 42s/);
+
+  assert.equal(knownCommand('CMD:TASKS_CARD'), true);
+  assert.equal(knownCommand('CMD:CAM_STOP'), true);
+  assert.equal(knownCommand('CMD:CAM_VIEW=cam-1'), true);
+  assert.equal(knownCommand('CMD:CAM_SENTINEL=1'), true);
+  assert.equal(knownCommand('CMD:CAM_PATROL=1|15'), true);
+  assert.equal(knownCommand('CMD:BLE=1'), true);
+  assert.equal(knownCommand('CMD:IDENTITY=Robo|Sala'), true);
 });

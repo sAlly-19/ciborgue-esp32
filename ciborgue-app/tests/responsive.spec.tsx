@@ -221,6 +221,14 @@ test('AdaptiveNavigation alterna entre Dock, Rail e Sidebar preservando badge e 
   const json = JSON.stringify(component!.toJSON());
   expect(json).toContain('Ciborgue');
   expect(json).toContain('Online');
+
+  // Sub-rotas cameras e rede devem destacar a aba Início
+  const homeSubRoutes = ['index', 'tempo', 'chat', 'configuracoes', 'cameras', 'rede'].map(name => ({ key: name, name }));
+  const camProps = { state: { index: 4, routes: homeSubRoutes }, navigation: props.navigation } as unknown as TabBarProps;
+  await act(async () => {
+    component!.update(<AdaptiveNavigation {...camProps} />);
+  });
+  expect(component!.root.findByProps({ accessibilityRole: 'tab', accessibilityLabel: 'Início' }).props.accessibilityState.selected).toBe(true);
 });
 
 test('Sheet adapta animação e apresentação entre retrato compacto e tablet', () => {
@@ -298,7 +306,8 @@ test('Ajustes exibe assinatura discreta da Café, preserva cards filtrados e nã
       .findAllByType(Card)
       .filter(card => card.props.style?.display !== 'none')
       .map(card => card.props.title);
-  expect(visibleCards().length).toBe(10);
+  expect(visibleCards().length).toBe(11);
+  expect(visibleCards()).toContain('Rede Multi-Ciborgue');
 
   const sysChoice = component!.root.findAllByType(Selection).find(item => item.props.label === 'Sistema')!;
   act(() => sysChoice.props.onPress());

@@ -81,16 +81,20 @@ def synthesize_robot_sfx(kind: str, sample_rate: int = 24000, volume: float = 1.
     return buf.tobytes()
 
 
+_SFX_PLAY_LOCK = threading.Lock()
+
+
 def play_sfx_async(kind: str, volume: float = 1.0):
     """Reproduz efeito sonoro de robô em background sem bloquear a interface."""
     if volume <= 0:
         return
 
     def _run():
-        try:
-            pcm = synthesize_robot_sfx(kind, 24000, volume)
-            with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
-                out.write(pcm)
-        except Exception:
-            pass
+        with _SFX_PLAY_LOCK:
+            try:
+                pcm = synthesize_robot_sfx(kind, 24000, volume)
+                with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
+                    out.write(pcm)
+            except Exception:
+                pass
     threading.Thread(target=_run, daemon=True).start()

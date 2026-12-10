@@ -87,6 +87,8 @@ enum MouthKey : uint8_t {
  * Motor leve de transições suaves (~280-320ms a 50 FPS) para LovyanGFX no Core 0.
  * Interpola cor RGB565, dimensões, pálpebras contínuas, intensidade de detalhes e morph elástico da boca.
  */
+extern bool hasExplicitEmotionActive();
+
 struct FaceMorphEngine {
     SpringF colR, colG, colB;
     SpringF eyeW, leftH, rightH, offX, offY, shakeAmp, tilt;
@@ -115,7 +117,7 @@ struct FaceMorphEngine {
 
     static MouthKey resolveMouthKey(RobotState st, FaceEmotion emo) {
         if (st == STATE_SPEAK)  return MK_SPEAK;
-        if (st == STATE_LISTEN) return MK_LISTEN;
+        if (st == STATE_LISTEN) return MK_CURIOUS;
         if (st == STATE_THINK)  return MK_THINK;
         switch (emo) {
             case EMO_HAPPY:
@@ -146,11 +148,10 @@ struct FaceMorphEngine {
     }
 
     void step(RobotState st, FaceEmotion emo, unsigned long now) {
+        const FaceEmotion activeEmo = (st == STATE_LISTEN && !hasExplicitEmotionActive()) ? EMO_CURIOUS : emo;
         // 1. Alvo de cor RGB888 para fusão suave
         float tr = 0.0f, tg = 190.0f, tb = 255.0f;
-        if (st == STATE_LISTEN) {
-            tr = 0.0f; tg = 250.0f; tb = 145.0f;
-        } else if (st == STATE_THINK) {
+        if (st == STATE_THINK) {
             tr = 185.0f + 60.0f * sinf((float)now * 0.0055f);
             tg = 95.0f;
             tb = 255.0f;
@@ -158,16 +159,16 @@ struct FaceMorphEngine {
             tr = 255.0f;
             tg = ((now / 333) & 1) ? 220.0f : 125.0f;
             tb = 0.0f;
-        } else if (emo >= EMO_CONFUSED && emo < EMO_COUNT) {
+        } else if (activeEmo >= EMO_CONFUSED && activeEmo < EMO_COUNT) {
             static_assert(sizeof(bench_face::extraColors) / sizeof(bench_face::extraColors[0]) ==
                               EMO_COUNT - EMO_CONFUSED,
                           "Extra colors must match FaceEmotion");
-            const uint32_t rgb = bench_face::extraColors[emo - EMO_CONFUSED];
+            const uint32_t rgb = bench_face::extraColors[activeEmo - EMO_CONFUSED];
             tr = (rgb >> 16) & 255;
             tg = (rgb >> 8) & 255;
             tb = rgb & 255;
         } else {
-            switch (emo) {
+            switch (activeEmo) {
                 case EMO_ANGRY:    tr = 255.0f; tg = 55.0f;  tb = 75.0f;   break;
                 case EMO_LOVE:     tr = 255.0f; tg = 90.0f;  tb = 190.0f; break;
                 case EMO_SAD:      tr = 85.0f;  tg = 165.0f; tb = 255.0f; break;
@@ -194,7 +195,7 @@ struct FaceMorphEngine {
 
         static_assert(sizeof(bench_face::poses) / sizeof(bench_face::poses[0]) == EMO_COUNT,
                       "Bench poses must match FaceEmotion");
-        const auto& pose = bench_face::poses[static_cast<unsigned>(emo)];
+        const auto& pose = bench_face::poses[static_cast<unsigned>(activeEmo)];
         eyeW.target = 76.0f * pose.w_scale;
         leftH.target = 81.2f * pose.lh_scale;
         rightH.target = 81.2f * pose.rh_scale;
@@ -226,18 +227,18 @@ struct FaceMorphEngine {
         blushY.target = pose.blush_y_off;
         sweatW.target = pose.sweat_alpha;
         sweatScale.target = pose.sweat_scale;
-        fearW.target = emo == EMO_FEAR;
-        shameW.target = emo == EMO_SHAME;
-        despairW.target = emo == EMO_DESPAIR;
-        loveW.target = emo == EMO_LOVE;
-        maliceW.target = emo == EMO_MALICE;
+        fearW.target = activeEmo == EMO_FEAR;
+        shameW.target = activeEmo == EMO_SHAME;
+        despairW.target = activeEmo == EMO_DESPAIR;
+        loveW.target = activeEmo == EMO_LOVE;
+        maliceW.target = activeEmo == EMO_MALICE;
         blushW.step(0.20f, 0.78f); blushIntensity.step(0.20f, 0.78f); blushY.step(0.20f, 0.78f);
         sweatW.step(0.20f, 0.78f); sweatScale.step(0.20f, 0.78f);
         fearW.step(0.20f, 0.78f); shameW.step(0.20f, 0.78f); despairW.step(0.20f, 0.78f);
         loveW.step(0.20f, 0.78f); maliceW.step(0.20f, 0.78f);
 
         // 3. Progresso do morph elástico da boca (~260ms em 50 FPS)
-        MouthKey nextMk = resolveMouthKey(st, emo);
+        MouthKey nextMk = resolveMouthKey(st, activeEmo);
         if (nextMk != currMouth) {
             prevMouth = currMouth;
             currMouth = nextMk;
@@ -1835,7 +1836,7 @@ public:
         const float amp = liveLipSync ? lipAmp : 0.0f;
         const float zcr = liveLipSync ? lipZcr : 0.0f;
         unlockState();
-        const FaceEmotion emotion = currentEmotion;
+        const FaceEmotion emotion = (state == STATE_LISTEN && !hasExplicitEmotionActive()) ? EMO_CURIOUS : currentEmotion;
         faceMorph.step(state, emotion, now);
 
 #if ENABLE_PHYSICAL_DISPLAY

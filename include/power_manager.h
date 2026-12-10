@@ -23,6 +23,7 @@
 extern volatile bool animPaused;
 extern volatile bool animIsParked;
 extern void setRobotState(RobotState newState);
+extern void triggerPhysicalVoiceListen();
 extern void setRobotEmotion(FaceEmotion newEmotion);
 extern void sendTelemetryPacket();
 extern void setDeskClockMode(bool active);
@@ -42,6 +43,7 @@ private:
     PowerStage stage = PWR_AWAKE;
     unsigned long lastActivityMillis = 0;
     bool sleepRequestedNow = false;
+    unsigned long sleepyReactionRestoreAtMs = 0;
 
     // Debounce e detecção de clique curto / pressão longa do botão BOOT (GPIO 0)
     int lastRawBtn = HIGH;
@@ -75,7 +77,7 @@ private:
                         } else if (display.isDeskClockActive()) {
                             registerActivity();
                             setDeskClockMode(false);
-                        } else if (stage == PWR_ECO_SLEEPY) {
+                        } else if (stage == PWR_ECO_SLEEPY || stage == PWR_LIGHT_SLEEP) {
                             registerActivity();
                             sfx.play(SFX_WAKE);
                         } else if (currentState == STATE_ALERT) {
@@ -84,6 +86,10 @@ private:
                             setRobotEmotion(EMO_NEUTRAL);
                         } else {
                             registerActivity();
+#if ENABLE_PHYSICAL_AUDIO
+                            triggerPhysicalVoiceListen();
+                            Serial.println("EVT:LOG=Botão BOOT: iniciando escuta de voz no microfone INMP441...");
+#else
                             bool nextMute = !nvs.isSfxMuted();
                             nvs.saveSfxMuted(nextMute);
                             if (!nextMute) {
@@ -91,6 +97,7 @@ private:
                             }
                             Serial.printf("EVT:LOG=Botão BOOT: áudio %s.\n", nextMute ? "mutado" : "reativado");
                             sendTelemetryPacket();
+#endif
                         }
                     }
                 }
@@ -117,16 +124,25 @@ public:
     }
 
     PowerStage getStage() const { return stage; }
+    bool isSleepingOrPending() const { return sleepRequestedNow || stage != PWR_AWAKE; }
+
+    void scheduleSleepyFaceRestore(unsigned long holdMs = 5000UL) {
+        if (stage == PWR_LIGHT_SLEEP || stage == PWR_ECO_SLEEPY) {
+            sleepyReactionRestoreAtMs = millis() + holdMs;
+        }
+    }
 
     void setDisplayBrightness(uint8_t level) {
         nvs.saveTftBrightness(level);
         if (stage == PWR_AWAKE) display.setBrightness(level);
         else if (stage == PWR_ECO_SLEEPY) display.setBrightness(min(uint8_t{35}, level));
+        else if (stage == PWR_LIGHT_SLEEP) display.setBrightness(min(uint8_t{20}, level));
     }
 
     void registerActivity() {
         lastActivityMillis = millis();
-        if (stage == PWR_ECO_SLEEPY) {
+        sleepyReactionRestoreAtMs = 0;
+        if (stage == PWR_ECO_SLEEPY || stage == PWR_LIGHT_SLEEP) {
             stage = PWR_AWAKE;
             display.setBrightness(nvs.getTftBrightness());
             led.setBrightnessScale(1.0f);
@@ -134,23 +150,22 @@ public:
             WiFi.setSleep(btActive ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
             setRobotEmotion(EMO_NEUTRAL);
             personality.onRested();
-            Serial.println("EVT:SLEEP=AWAKE");
-            Serial.println("EVT:LOG=Saiu do Modo Eco (atividade detectada).");
+            serialWriteLine("EVT:SLEEP=AWAKE");
+            serialWriteLine("EVT:LOG=Acordou do Modo Sono (atividade detectada).");
+            requestTelemetryPacket();
         }
     }
 
     void enterEcoMode() {
         if (stage != PWR_AWAKE) return;
         stage = PWR_ECO_SLEEPY;
+        setRobotState(STATE_IDLE);
         setRobotEmotion(EMO_SLEEPY);
         display.setSubtitle("Modo Eco (Sonolento)...");
         display.setBrightness(min(uint8_t{35}, nvs.getTftBrightness()));
         led.setBrightnessScale(0.22f);
-        if (nvs.isWifiConnected()) {
-            WiFi.setSleep(true);
-        }
         Serial.println("EVT:SLEEP=ECO");
-        Serial.println("EVT:LOG=Estágio 1 do Sono: Modo Eco / Sonolento ativado (Wi-Fi ativo em Modem Sleep).");
+        Serial.println("EVT:LOG=Estágio 1 do Sono: Modo Eco / Sonolento ativado (Wi-Fi mantido online).");
         sendTelemetryPacket();
     }
 
@@ -160,87 +175,23 @@ public:
 
     void enterLightSleep(volatile RobotState& currentState) {
         if (portal.isActive() || display.isDeskClockActive() || alarms.isRinging()) {
-            Serial.println("EVT:LOG=Light Sleep ignorado porque Portal, Desk Clock ou Alarme está ativo.");
+            Serial.println("EVT:LOG=Modo Sono ignorado porque Portal, Desk Clock ou Alarme está ativo.");
             return;
         }
 
+        // Sono Conectado: nunca desconecta Wi-Fi nem pausa o microfone/Edge Impulse ("Ciborgue")
+        stage = PWR_LIGHT_SLEEP;
+        animPaused = false;
+        setRobotState(STATE_IDLE);
+        setRobotEmotion(EMO_SLEEPY);
+        display.setSubtitle("Dormindo... diga Ciborgue");
+        display.setBrightness(min(uint8_t{20}, nvs.getTftBrightness()));
+        led.setBrightnessScale(0.0f);
+        led.turnOff();
         sfx.play(SFX_SLEEP);
-        sfx.waitIdle(350);
 
         Serial.println("EVT:SLEEP=LIGHT");
-        Serial.println("EVT:LOG=Estágio 2 do Sono: entrando em Light Sleep (acorda por Touch GPIO 1, BOOT GPIO 0 ou Serial).");
-        Serial.flush();
-        delay(30);
-
-        // Pausa a task de animação de forma sincronizada e apaga LED/Display
-        animPaused = true;
-        unsigned long waitStart = millis();
-        while (!animIsParked && (millis() - waitStart < 80UL)) {
-            delay(2);
-        }
-        led.turnOff();
-        display.setBrightness(0);
-
-        // Desliga o rádio Wi-Fi antes do Light Sleep
-        bool hadWifi = nvs.hasWifiCredentials();
-        WiFi.disconnect(false);
-        WiFi.mode(WIFI_OFF);
-        delay(20);
-
-        // Configura os 3 despertadores sem reiniciar
-        if (digitalRead(PIN_BOOT_BUTTON) == HIGH) {
-            gpio_wakeup_enable((gpio_num_t)PIN_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
-            esp_sleep_enable_gpio_wakeup();
-        }
-        uart_set_wakeup_threshold(UART_NUM_0, 3);
-        esp_sleep_enable_uart_wakeup(UART_NUM_0);
-#if ENABLE_TOUCH_SENSOR
-        touchSleepWakeUpEnable(PIN_TOUCH_HEAD, TOUCH_SLEEP_WAKE_DELTA);
-#endif
-
-        stage = PWR_LIGHT_SLEEP;
-        esp_light_sleep_start();
-
-        // === RETORNO INSTANTÂNEO DO LIGHT SLEEP (SEM REBOOT) ===
-        esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-        gpio_wakeup_disable((gpio_num_t)PIN_BOOT_BUTTON);
-
-#if ENABLE_TOUCH_SENSOR
-        int8_t pad = digitalPinToTouchChannel(PIN_TOUCH_HEAD);
-        if (pad >= 0) {
-            touch_pad_sleep_channel_enable((touch_pad_t)pad, false);
-        }
-        touchSensor.resetAfterWake();
-#endif
-
-        stage = PWR_AWAKE;
-        lastActivityMillis = millis();
-        display.setBrightness(nvs.getTftBrightness());
-        led.setBrightnessScale(1.0f);
-        animPaused = false;
-        personality.onRested();
-
-        if (hadWifi) {
-            nvs.triggerAsyncReconnect();
-        }
-
-        const char* causeStr = "OUTRO";
-        if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD) causeStr = "TOUCH_GPIO1";
-        else if (cause == ESP_SLEEP_WAKEUP_GPIO) causeStr = "BOTAO_BOOT";
-        else if (cause == ESP_SLEEP_WAKEUP_UART) causeStr = "SERIAL_UART";
-
-        Serial.println("EVT:SLEEP=AWAKE");
-        Serial.printf("EVT:LOG=Acordou do Light Sleep sem reboot (causa=%s)!\n", causeStr);
-
-        if (cause == ESP_SLEEP_WAKEUP_TOUCHPAD) {
-            setRobotState(STATE_IDLE);
-            touchSensor.triggerPetReaction(true, true);
-        } else {
-            setRobotState(STATE_IDLE);
-            setRobotEmotion(EMO_NEUTRAL);
-            sfx.play(SFX_WAKE);
-        }
+        Serial.println("EVT:LOG=Modo Sono Conectado ativo (face SLEEPY, brilho=20, LED apagado, Wi-Fi e 'Ciborgue' online).");
         sendTelemetryPacket();
     }
 
@@ -248,9 +199,27 @@ public:
         handleBootButton(currentState);
 
         if (sleepRequestedNow) {
+            // Aguarda terminar eventual despedida ("Boa noite") antes de fixar o sono conectado
+            if (currentState == STATE_SPEAK || currentState == STATE_THINK) {
+                return;
+            }
             sleepRequestedNow = false;
             enterLightSleep(currentState);
             return;
+        }
+
+        if (sleepyReactionRestoreAtMs != 0 && (long)(millis() - sleepyReactionRestoreAtMs) >= 0) {
+            sleepyReactionRestoreAtMs = 0;
+            if (stage == PWR_LIGHT_SLEEP || stage == PWR_ECO_SLEEPY) {
+                setRobotState(STATE_IDLE);
+                setRobotEmotion(EMO_SLEEPY);
+                if (stage == PWR_LIGHT_SLEEP) {
+                    display.setSubtitle("Dormindo... diga Ciborgue");
+                    display.setBrightness(min(uint8_t{20}, nvs.getTftBrightness()));
+                    led.setBrightnessScale(0.0f);
+                    led.turnOff();
+                }
+            }
         }
 
         // Nunca dorme durante atividades ativas, Desk Clock, Alarme tocando ou Portal Cativo

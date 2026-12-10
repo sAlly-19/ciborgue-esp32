@@ -46,9 +46,18 @@ export const meshQuickEmotions = {
   WINK: 'Piscadinha',
   COOL: 'Chavoso',
 } as const;
+export const ttsVoices = {
+  Puck: 'Puck',
+  Kore: 'Kore',
+  Aoede: 'Aoede',
+  Charon: 'Charon',
+  Fenrir: 'Fenrir',
+  Zephyr: 'Zephyr',
+} as const;
 export const fixedCommands = [
   'PING', 'CMD:GET_STATUS', 'CMD:SLEEP', 'CMD:ECO', 'CMD:WAKE', 'CMD:PET', 'CMD:TFT_TEST',
   'CMD:PORTAL', 'CMD:PORTAL_STOP', 'CMD:AP_DEBUG', 'CMD:CLEAR_HISTORY', 'CMD:WIDGET_CLOSE',
   'CMD:TASKS_CARD', 'CMD:CAM_STOP', 'CMD:BLE_PIN', 'CMD:BLE=0', 'CMD:BLE=1',
+  'CMD:LISTEN', 'CMD:AUDIO_TEST', 'CMD:MIC_TEST',
   'CMD:TASK_CLEAR', 'CMD:MEM_CLEAR', 'CMD:ALARM_CLEAR', 'CMD:POMO_STOP', 'CMD:TIMER_STOP', 'CMD:MOOD_CARD',
 ];

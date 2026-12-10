@@ -9,6 +9,8 @@
 #include "sfx_synth.h"
 #include "personality_manager.h"
 
+extern void speakOutLoud(const String& text);
+
 enum PomodoroPhase {
     POMO_INACTIVE = 0,
     POMO_FOCUS,
@@ -119,35 +121,31 @@ public:
                 phase = POMO_BREAK;
                 startMillis = now;
                 targetMillis = now + ((unsigned long)breakDurationSec * 1000UL);
-                currentEmotion = EMO_HAPPY;
-                display.setEmotion(EMO_HAPPY);
+                setRobotEmotion(EMO_HAPPY);
                 display.syncPomodoro(true, false, breakDurationSec, breakDurationSec, goalLabel);
                 display.showPomodoroWidget();
                 personality.onPomodoroCompleted();
                 led.setCustomColor(0, 255, 140, LED_MODE_RAINBOW);
                 sfx.play(SFX_POMO_BREAK);
-                Serial.println("EVT:EMOTION=HAPPY");
                 emitStatusPacket(true);
 
                 int breakMin = max(1, breakDurationSec / 60);
                 String msg = String("Parabéns! Você concluiu o foco em ") + goalLabel +
                              "! Hora de esticar o corpo, beber água e descansar por " + String(breakMin) + " minutos!";
                 display.setSubtitle(msg);
-                Serial.printf("EVT:SAY=%s\n", msg.c_str());
+                speakOutLoud(msg);
             } else if (phase == POMO_BREAK) {
                 // Concluiu a Pausa -> Volta ao IDLE
                 phase = POMO_INACTIVE;
-                currentEmotion = EMO_WINK;
-                display.setEmotion(EMO_WINK);
+                setRobotEmotion(EMO_WINK);
                 display.syncPomodoro(false, true, 0, 1500, goalLabel);
                 led.setStateMode();
                 sfx.play(SFX_HAPPY);
-                Serial.println("EVT:EMOTION=WINK");
                 emitStatusPacket(true);
 
                 String msg = "Pausa do Pomodoro concluída! Baterias recarregadas, estou pronto para o próximo round!";
                 display.setSubtitle(msg);
-                Serial.printf("EVT:SAY=%s\n", msg.c_str());
+                speakOutLoud(msg);
             }
         }
     }

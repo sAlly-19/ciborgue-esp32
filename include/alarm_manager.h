@@ -16,6 +16,7 @@ extern void setRobotState(RobotState newState);
 extern void setRobotEmotion(FaceEmotion newEmotion);
 extern void notifyUserActivity();
 extern void sendTelemetryPacket();
+extern void speakOutLoud(const String& text);
 
 /**
  * Gerencia até 6 despertadores recorrentes persistidos na Flash NVS ("cib_alm") com disparo NTP.
@@ -296,7 +297,7 @@ public:
             String wOut;
             serializeJson(wDoc, wOut);
             Serial.printf("EVT:WIDGET=%s\n", wOut.c_str());
-            Serial.printf("EVT:SAY=Atenção! Alarme das %s: %s!\n", hhmm.c_str(), a.label.c_str());
+            speakOutLoud(String("Atenção! Alarme das ") + hhmm + ": " + a.label + "!");
             sendTelemetryPacket();
             break;
         }

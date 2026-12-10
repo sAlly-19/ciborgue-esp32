@@ -555,8 +555,8 @@ class WidgetsOverlayRenderer:
         data = weather_cache if (active_widget.get("temp") is None and weather_cache) else active_widget
         temp = data.get("temp", 25.0)
         desc = str(data.get("desc", "Ensolarado"))
-        humidity = data.get("humidity", 55)
-        feels = data.get("feels_like", round(float(temp)))
+        humidity = data.get("humidity", data.get("hum", 55))
+        feels = data.get("feels_like", data.get("feels", round(float(temp))))
 
         # Hero esquerdo: Ícone climático vetorial grande
         cls._draw_icon_weather(painter, 68.0, 102.0, 28.0, desc)
@@ -819,8 +819,8 @@ class WidgetsOverlayRenderer:
     def _draw_body_pc_control(cls, painter: QPainter, active_widget: dict, accent: QColor):
         cls._draw_icon_monitor(painter, 148.0, 92.0, 20.0, accent)
 
-        headline = str(active_widget.get("title") or "Comando Executado")
-        detail = str(active_widget.get("detail") or "Operação aplicada com sucesso no PC")
+        headline = str(active_widget.get("title") or active_widget.get("action") or "Comando Executado")
+        detail = str(active_widget.get("detail") or active_widget.get("param") or "Operação aplicada com sucesso no PC")
 
         painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
         painter.setPen(QColor(248, 250, 252))

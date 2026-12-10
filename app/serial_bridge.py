@@ -9,6 +9,7 @@ import serial
 import serial.tools.list_ports
 
 from app.config import PROJECT_ROOT
+from app.secure_store import SecureLocalStore
 from app.signals import BridgeSignals
 
 
@@ -29,13 +30,14 @@ def find_esp32_serial_port(preferred: str = "AUTO") -> str | None:
             if p.device.upper() == preferred.upper():
                 return p.device
 
+    usb_vids = {0x303A, 0x1A86, 0x10C4, 0x0403}
     for p in ports:
         desc = f"{p.description} {p.manufacturer or ''} {p.hwid}".lower()
-        if any(k in desc for k in ["ch343", "ch340", "cp210", "espressif", "usb-enhanced-serial", "jtag", "uart", "usb"]):
-            return p.device
-
-    for p in ports:
-        if p.device.upper() != "COM1":
+        if "bluetooth" in desc or "bthmodem" in desc:
+            continue
+        if getattr(p, "vid", None) in usb_vids or any(
+            k in desc for k in ["ch343", "ch340", "cp210", "espressif", "usb-enhanced-serial", "jtag", "usb serial"]
+        ):
             return p.device
     return None
 
@@ -110,7 +112,14 @@ class SerialBridgeManager:
         self.ser = None
         self.wifi_ip = None
         self.device_wifi_ip: str | None = None
+        self.secure_store = SecureLocalStore()
         self.http_session = requests.Session()
+        self.http_lock = threading.Lock()
+        self._logged_401 = False
+        self.device_token = ""
+        saved_token = self.secure_store.get_device_token() or os.getenv("CIBORGUE_DEVICE_TOKEN", "").strip()
+        if saved_token:
+            self.set_device_token(saved_token, persist=False)
         self.lock = threading.Lock()
         self.lipsync_lock = threading.Lock()
         self.latest_lipsync = None
@@ -130,10 +139,12 @@ class SerialBridgeManager:
 
     def _save_local_mirror(self):
         try:
-            MIRROR_JSON_PATH.write_text(
+            tmp = MIRROR_JSON_PATH.with_suffix(".tmp")
+            tmp.write_text(
                 json.dumps(self.mirror_state, ensure_ascii=False, indent=2),
                 encoding="utf-8"
             )
+            os.replace(tmp, MIRROR_JSON_PATH)
         except Exception:
             pass
 
@@ -161,7 +172,8 @@ class SerialBridgeManager:
             return
         _, amp, zcr = sample
         with self.lock:
-            self.ser.write(f"CMD:LIPSYNC={amp:.3f},{zcr:.3f}\n".encode("ascii"))
+            if self.ser and self.ser.is_open:
+                self.ser.write(f"CMD:LIPSYNC={amp:.3f},{zcr:.3f}\n".encode("ascii"))
 
     def send_cmd(self, cmd: str):
         cmd = cmd.strip()
@@ -188,11 +200,44 @@ class SerialBridgeManager:
             return None
         clean_path = path if path.startswith("/") else f"/{path}"
         try:
-            r = self.http_session.post(f"http://{ip}{clean_path}", json=payload, timeout=timeout)
+            with self.http_lock:
+                r = self.http_session.post(f"http://{ip}{clean_path}", json=payload, timeout=timeout)
             if r.status_code == 200:
                 return r.json()
         except Exception as e:
             self.signals.log_message.emit(f"[Wi-Fi] Falha em {clean_path} ({ip}): {e}")
+        return None
+
+    def set_device_token(self, token: str, persist: bool = True):
+        clean = (token or "").strip()
+        if not clean:
+            return
+        self.device_token = clean
+        self._logged_401 = False
+        with self.http_lock:
+            self.http_session.headers["Authorization"] = f"Bearer {clean}"
+        if persist:
+            try:
+                self.secure_store.set_device_token(clean)
+            except Exception:
+                pass
+
+    def _poll_chat_job(self, base_url: str, job_id: str, timeout_s: float = 16.0) -> dict | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and self.running:
+            with self.http_lock:
+                r = self.http_session.get(
+                    f"{base_url}/api/chat/result",
+                    params={"id": job_id},
+                    timeout=3.0,
+                )
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            status = str(data.get("status", "")).lower()
+            if status in ("done", "error"):
+                return data
+            time.sleep(0.25)
         return None
 
     def _send_wifi_cmd_async(self, ip: str, cmd: str):
@@ -203,21 +248,32 @@ class SerialBridgeManager:
                 if not pergunta:
                     return
                 self.signals.state_changed.emit("THINK")
-                r = self.http_session.post(
-                    f"{base_url}/api/chat",
-                    json={"message": pergunta},
-                    timeout=15
-                )
-                if r.status_code == 200:
+                with self.http_lock:
+                    r = self.http_session.post(
+                        f"{base_url}/api/chat",
+                        json={"message": pergunta},
+                        timeout=6
+                    )
+                data = None
+                if r.status_code == 202:
+                    job_id = str(r.json().get("job_id", "")).strip()
+                    if job_id:
+                        data = self._poll_chat_job(base_url, job_id)
+                elif r.status_code == 200:
                     data = r.json()
-                    reply = data.get("reply", "").strip()
-                    emo = data.get("emotion", "")
+                if isinstance(data, dict) and data.get("status") != "error":
+                    reply = str(data.get("reply", "")).strip()
+                    emo = str(data.get("emotion", "")).strip()
                     if emo:
                         self.signals.emotion_changed.emit(emo)
-                    if reply:
+                    if reply and reply != self.last_wifi_reply:
                         self.last_wifi_reply = reply
-                        self.signals.say_requested.emit(reply)
+                        self.signals.say_requested.emit(reply, "device")
                     self._sync_wifi_tasks_and_memories(ip)
+                else:
+                    self.signals.state_changed.emit("IDLE")
+                    err_msg = data.get("error", f"HTTP {r.status_code}") if isinstance(data, dict) else f"HTTP {r.status_code}"
+                    self.signals.log_message.emit(f"[Wi-Fi] Falha no chat: {err_msg}")
             elif cmd.startswith("CMD:TFT_BRI="):
                 brightness = int(cmd.split("=", 1)[1])
                 r = self.http_session.post(
@@ -349,7 +405,7 @@ class SerialBridgeManager:
             # Se você falou com o Ciborgue pelo App Android, o PC também mostra e fala em sincronia!
             self.last_wifi_reply = reply
             self.signals.log_message.emit("<b>[Sincronia Wi-Fi]</b> Nova resposta detectada no ESP32.")
-            self.signals.say_requested.emit(reply)
+            self.signals.say_requested.emit(reply, "device")
 
     def _worker_loop(self):
         preferred_port = os.getenv("SERIAL_PORT", "AUTO")
@@ -376,6 +432,8 @@ class SerialBridgeManager:
                         self.signals.log_message.emit(f"[Serial] Conectado ao ESP32-S3 na porta <b>{usb_port}</b>.")
                         time.sleep(0.4)
                         self.send_cmd("PING")
+                        time.sleep(0.08)
+                        self.send_cmd("CMD:GET_TOKEN")
 
                         if not self.provisioned_once:
                             self.provisioned_once = True
@@ -416,29 +474,36 @@ class SerialBridgeManager:
                 if found:
                     self.wifi_ip = found
                     self.last_wifi_reply = None
+                    self._logged_401 = False
                     self.signals.serial_status.emit(True, f"Wi-Fi {found} (Sem Fio)")
                     self.signals.log_message.emit(
                         f"<b>[Wi-Fi] ESP32-S3 encontrado ({found}).</b> Operando sem fio e sincronizado."
                     )
-                    # Destrava estado THINK caso o app Android tenha deixado em THINK
-                    try:
-                        self.http_session.post(f"http://{found}/api/command", json={"cmd": "TTS:DONE"}, timeout=2)
-                    except Exception:
-                        pass
                     self._sync_wifi_tasks_and_memories(found)
                 else:
                     self.signals.serial_status.emit(False, "Procurando USB ou Wi-Fi (UDP 4210)...")
                     time.sleep(1.5)
                     continue
 
-            # Polling leve via Wi-Fi a cada 0.85s
+            # Polling leve via Wi-Fi a cada 0.85s (sem acordar o robo do Sono Conectado)
             try:
-                r = self.http_session.get(f"http://{self.wifi_ip}/api/status", timeout=2.5)
+                with self.http_lock:
+                    r = self.http_session.get(f"http://{self.wifi_ip}/api/status", timeout=2.5)
                 if r.status_code == 200:
+                    if self._logged_401:
+                        self._logged_401 = False
+                        self.signals.serial_status.emit(True, f"Wi-Fi {self.wifi_ip} (Sem Fio)")
                     self._apply_wifi_status_dict(r.json(), speak_on_new_reply=True)
                     if time.time() - self.last_sync_tasks_ts > 8.0:
                         self.last_sync_tasks_ts = time.time()
                         self._sync_wifi_tasks_and_memories(self.wifi_ip)
+                elif r.status_code in (401, 403):
+                    self.signals.serial_status.emit(False, f"Wi-Fi {self.wifi_ip} · Token nao autorizado")
+                    if not self._logged_401:
+                        self._logged_401 = True
+                        self.signals.log_message.emit(
+                            f"<b>[Wi-Fi] HTTP {r.status_code}:</b> DEVICE_TOKEN recusado por {self.wifi_ip}. Conecte via cabo USB uma vez para sincronizar o token."
+                        )
                 time.sleep(0.85)
             except Exception:
                 self.signals.serial_status.emit(False, f"Reconectando Wi-Fi ({self.wifi_ip})...")
@@ -466,9 +531,14 @@ class SerialBridgeManager:
             parts = line.split("=", 1)[1].split(",")
             if len(parts) >= 4:
                 self.signals.led_changed.emit(int(parts[0]), int(parts[1]), int(parts[2]), parts[3])
+        elif line.startswith("EVT:DEVICE_TOKEN="):
+            tok = line.split("=", 1)[1].strip()
+            if tok:
+                self.set_device_token(tok, persist=True)
+                self.signals.log_message.emit("[Seguranca] DEVICE_TOKEN sincronizado via USB Serial.")
         elif line.startswith("EVT:SAY="):
             msg = line.split("=", 1)[1].strip()
-            self.signals.say_requested.emit(msg)
+            self.signals.say_requested.emit(msg, "device")
         elif line.startswith("EVT:TELEMETRY="):
             raw_json = line.split("=", 1)[1].strip()
             try:

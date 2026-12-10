@@ -7,9 +7,6 @@ from app import CiborgueWorkbenchWindow
 def main():
     app = QApplication(sys.argv)
     win = CiborgueWorkbenchWindow()
-    win.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-    win.show()
-    win.setWindowFlag(Qt.WindowStaysOnTopHint, False)
     win.show()
     win.raise_()
     win.activateWindow()

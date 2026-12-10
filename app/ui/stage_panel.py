@@ -73,13 +73,16 @@ class StagePanel(QFrame):
         on_mic_changed,
         on_test_voice,
         on_listen_now=None,
+        on_wake_thresh_apply=None,
         parent=None,
     ):
         super().__init__(parent)
         self.face_canvas = face_canvas
         self._on_listen_now = on_listen_now
+        self._on_wake_thresh_apply = on_wake_thresh_apply
         self.setProperty("surface", "card")
         self._last_device_brightness: int | None = None
+        self._last_device_wake_thresh: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -252,6 +255,23 @@ class StagePanel(QFrame):
         self.bar_mic.setFormat("Nível do microfone: %p%")
         v_lay.addWidget(self.bar_mic, 2, 0, 1, 3)
 
+        self.lbl_wake_val = QLabel("Wake: 75%")
+        self.lbl_wake_val.setProperty("role", "muted")
+        v_lay.addWidget(self.lbl_wake_val, 3, 0)
+
+        self.slider_wake_thresh = QSlider(Qt.Horizontal)
+        self.slider_wake_thresh.setRange(50, 95)
+        self.slider_wake_thresh.setValue(75)
+        self.slider_wake_thresh.valueChanged.connect(self._on_wake_slider_changed)
+        v_lay.addWidget(self.slider_wake_thresh, 3, 1)
+
+        self.btn_apply_wake = QPushButton("Aplicar")
+        self.btn_apply_wake.clicked.connect(
+            lambda: self._on_wake_thresh_apply(self.slider_wake_thresh.value())
+            if self._on_wake_thresh_apply else None
+        )
+        v_lay.addWidget(self.btn_apply_wake, 3, 2)
+
         root.addWidget(card_voice)
         root.addStretch(1)
 
@@ -271,6 +291,18 @@ class StagePanel(QFrame):
         self.slider_brightness.setEnabled(True)
         self.lbl_bri_val.setText(str(self.slider_brightness.value()))
         self.btn_apply_brightness.setEnabled(self.slider_brightness.value() != value)
+
+    def _on_wake_slider_changed(self, value: int):
+        self.lbl_wake_val.setText(f"Wake: {value}%")
+
+    def sync_wake_thresh_from_device(self, value: int):
+        if not (50 <= value <= 95):
+            return
+        old = self._last_device_wake_thresh
+        self._last_device_wake_thresh = value
+        if old is None or self.slider_wake_thresh.value() == old:
+            self.slider_wake_thresh.setValue(value)
+        self.lbl_wake_val.setText(f"Wake: {self.slider_wake_thresh.value()}%")
 
     def set_desk_clock_ui(self, active: bool):
         if active:

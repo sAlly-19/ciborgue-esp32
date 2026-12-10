@@ -157,6 +157,7 @@ private:
     bool wifiEventsHooked = false;
     unsigned long pendingConnectAt = 0;
     unsigned long connectedSinceAt = 0;
+    unsigned long portalOpenedAt = 0;
 
     static constexpr uint8_t DEBUG_RING_SIZE = 20;
     char debugEvents[DEBUG_RING_SIZE][128] = {{0}};
@@ -245,6 +246,11 @@ private:
         html += nvs.hasGeminiKey()
             ? "<span class=\"b ok\">Key: Salva</span>"
             : "<span class=\"b\">Key: Pendente</span>";
+        html += "</div>";
+
+        html += "<div style=\"margin-bottom:10px;padding:10px;border-radius:10px;background:#09101c;border:1px solid #1e293b;font-size:12px;word-break:break-all\">";
+        html += "<b>Token API (Bearer):</b> <code>" + htmlEscape(nvs.getDeviceToken()) + "</code><br>";
+        html += "<b>Senha AP WPA2:</b> <code>" + htmlEscape(nvs.getApPassword()) + "</code>";
         html += "</div>";
 
         html += "<button type=\"button\" id=\"sb\" class=\"btn sec\" onclick=\"sw()\">Escanear Redes Wi-Fi</button>";
@@ -425,7 +431,8 @@ public:
             delay(100);
         }
 
-        bool apOk = WiFi.softAP(CAPTIVE_AP_SSID, nullptr, 6, 0, 4);
+        bool apOk = WiFi.softAP(CAPTIVE_AP_SSID, nvs.getApPassword().c_str(), 6, 0, 4);
+        portalOpenedAt = millis();
         delay(200);
         WiFi.setTxPower(WIFI_POWER_15dBm);
 
@@ -459,8 +466,10 @@ public:
         logDebug(initMsg);
 
         Serial.println("EVT:PORTAL=1");
-        Serial.printf("EVT:LOG=Portal Cativo aberto! Conecte no Wi-Fi '%s' -> http://%s\n",
-                      CAPTIVE_AP_SSID, realIp.toString().c_str());
+        Serial.printf("EVT:AP_PASS=%s\n", nvs.getApPassword().c_str());
+        Serial.printf("EVT:DEVICE_TOKEN=%s\n", nvs.getDeviceToken().c_str());
+        Serial.printf("EVT:LOG=Portal Cativo aberto (WPA2)! Conecte no Wi-Fi '%s' (senha=%s) -> http://%s\n",
+                      CAPTIVE_AP_SSID, nvs.getApPassword().c_str(), realIp.toString().c_str());
         sendTelemetryPacket();
     }
 
@@ -500,6 +509,13 @@ public:
             nvs.triggerAsyncReconnect();
         }
 
+        // Fecha automaticamente o SoftAP apos 10 minutos para evitar exposicao prolongada
+        if (portalOpenedAt > 0 && (millis() - portalOpenedAt) >= PORTAL_AUTO_CLOSE_MS) {
+            Serial.println("EVT:LOG=Portal Cativo expirado (10 min): encerrando AP automaticamente.");
+            stopPortal();
+            return;
+        }
+
         // Auto-fechamento seguro quando o Wi-Fi STA conectar (mantém portal manual aberto até salvar nova rede)
         if ((!openedManually || awaitingNewConnection) && WiFi.status() == WL_CONNECTED) {
             if (connectedSinceAt == 0) {
@@ -537,6 +553,10 @@ public:
         });
 
         server.on("/api/wifi_scan", HTTP_GET, [this, &server]() {
+            if (!active && !nvs.validateBearerToken(server.header("Authorization"))) {
+                server.send(401, "application/json", "{\"ok\":false,\"error\":\"Nao autorizado\"}");
+                return;
+            }
             notifyUserActivity();
             nvs.setScanInProgress(true);
             bool staWasOff = ((WiFi.getMode() & WIFI_STA) == 0);

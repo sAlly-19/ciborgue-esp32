@@ -1,0 +1,30 @@
+{
+  "name": "ciborgue_wakeword",
+  "version": "1.0.0",
+  "description": "Edge Impulse offline wake word model (ciborgue) for ESP32-S3",
+  "build": {
+    "srcDir": ".",
+    "includeDir": ".",
+    "srcFilter": [
+      "+<tflite-model/>",
+      "+<edge-impulse-sdk/dsp/>",
+      "+<edge-impulse-sdk/tensorflow/>",
+      "+<edge-impulse-sdk/porting/arduino/>",
+      "-<edge-impulse-sdk/dsp/image/>",
+      "-<edge-impulse-sdk/dsp/ei_dsp_handle.cpp>",
+      "-<edge-impulse-sdk/CMSIS/>",
+      "-<edge-impulse-sdk/cmake/>",
+      "-<edge-impulse-sdk/third_party/>"
+    ],
+    "flags": [
+      "-I.",
+      "-Imodel-parameters",
+      "-Iedge-impulse-sdk",
+      "-Itflite-model",
+      "-DEI_PORTING_ARDUINO=1",
+      "-DEI_CLASSIFIER_TFLITE_ENABLE_ESP_NN=0",
+      "-DEI_CLASSIFIER_TFLITE_ENABLE_CMSIS_NN=0",
+      "-DEI_CLASSIFIER_TFLITE_DISABLE_INFERENCING_DEBUG=1"
+    ]
+  }
+}

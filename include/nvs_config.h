@@ -4,6 +4,9 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_system.h>
+#include <lwip/dns.h>
+#include <lwip/ip_addr.h>
 #include <time.h>
 #include "config.h"
 #include "robot_types.h"
@@ -17,15 +20,42 @@ private:
     String defaultCity;
 
     uint8_t tftBrightness = TFT_AWAKE_BRIGHTNESS;
-    bool bleEnabled = true;
+    bool bleEnabled = false;
     uint8_t sfxVolume       = 75;
     bool    sfxMuted        = false;
     bool    sfxIdleEnabled  = true;
     bool    fastPathEnabled = true;
+    bool    micVadEnabled   = true;
+    uint16_t micVadThreshold = VOICE_VAD_DEFAULT_THRESH;
+    uint8_t wakeThresholdPct = VOICE_WAKE_DEFAULT_THRESH_PCT;
+    String  ttsVoice        = GEMINI_TTS_DEFAULT_VOICE;
     String  deviceId        = "";
     String  deviceName      = "Ciborgue";
     String  deviceRoom      = "LAN";
     String  meshKey         = "";
+    String  deviceToken     = "";
+    String  apPassword      = "";
+
+    static String generateRandomHex(size_t hexChars) {
+        static const char HEX_DIGITS[] = "0123456789abcdef";
+        String out;
+        out.reserve(hexChars);
+        for (size_t i = 0; i < hexChars; ++i) {
+            out += HEX_DIGITS[esp_random() & 0x0FU];
+        }
+        return out;
+    }
+
+    static String generateRandomApPassword(size_t len = 10) {
+        static const char ALPHABET[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+        const size_t alphaLen = sizeof(ALPHABET) - 1U;
+        String out;
+        out.reserve(len);
+        for (size_t i = 0; i < len; ++i) {
+            out += ALPHABET[esp_random() % alphaLen];
+        }
+        return out;
+    }
 
     bool ntpConfigured          = false;
     bool portalActiveFlag       = false;
@@ -54,19 +84,37 @@ public:
         geminiKey       = prefs.getString("gemini_key", "");
         defaultCity     = prefs.getString("city", "Sao Paulo");
         tftBrightness   = prefs.getUChar("tft_bri", TFT_AWAKE_BRIGHTNESS);
-        bleEnabled      = prefs.getBool("ble_enabled", true);
+        bleEnabled      = prefs.getBool("ble_enabled", false);
         sfxVolume       = (uint8_t)constrain((int)prefs.getUChar("sfx_vol", 75), 0, 100);
         sfxMuted        = prefs.getBool("sfx_mute", false);
         sfxIdleEnabled  = prefs.getBool("sfx_idle", true);
         fastPathEnabled = prefs.getBool("fast_path", true);
+        micVadEnabled   = prefs.getBool("mic_vad", true);
+        micVadThreshold = (uint16_t)constrain((int)prefs.getUShort("mic_thresh", VOICE_VAD_DEFAULT_THRESH), 150, 4000);
+        wakeThresholdPct = (uint8_t)constrain((int)prefs.getUChar("wake_thresh", VOICE_WAKE_DEFAULT_THRESH_PCT), 50, 95);
+        ttsVoice        = prefs.getString("tts_voice", GEMINI_TTS_DEFAULT_VOICE);
+        ttsVoice.trim();
+        if (ttsVoice.length() == 0) ttsVoice = GEMINI_TTS_DEFAULT_VOICE;
         deviceName      = prefs.getString("dev_name", "Ciborgue");
         deviceRoom      = prefs.getString("dev_room", "LAN");
         meshKey         = prefs.getString("mesh_key", "");
+        deviceToken     = prefs.getString("api_token", "");
+        apPassword      = prefs.getString("ap_pass", "");
         deviceName.trim();
         deviceRoom.trim();
         meshKey.trim();
+        deviceToken.trim();
+        apPassword.trim();
         if (deviceName.length() == 0) deviceName = "Ciborgue";
         if (deviceRoom.length() == 0) deviceRoom = "LAN";
+        if (deviceToken.length() < 16) {
+            deviceToken = generateRandomHex(32);
+            prefs.putString("api_token", deviceToken);
+        }
+        if (apPassword.length() < 8) {
+            apPassword = generateRandomApPassword(10);
+            prefs.putString("ap_pass", apPassword);
+        }
         prefs.end();
     }
 
@@ -144,6 +192,44 @@ public:
         prefs.end();
     }
 
+    void saveMicVadEnabled(bool enabled) {
+        if (micVadEnabled == enabled) return;
+        micVadEnabled = enabled;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putBool("mic_vad", micVadEnabled);
+        prefs.end();
+    }
+
+    void saveMicVadThreshold(int thresh) {
+        uint16_t clamped = (uint16_t)constrain(thresh, 150, 4000);
+        if (micVadThreshold == clamped) return;
+        micVadThreshold = clamped;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putUShort("mic_thresh", micVadThreshold);
+        prefs.end();
+    }
+
+    void saveWakeThresholdPct(int pct) {
+        uint8_t clamped = (uint8_t)constrain(pct, 50, 95);
+        if (wakeThresholdPct == clamped) return;
+        wakeThresholdPct = clamped;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putUChar("wake_thresh", wakeThresholdPct);
+        prefs.end();
+    }
+
+    void saveTtsVoice(const String& voice) {
+        String clean = voice;
+        clean.trim();
+        if (clean.length() > 24) clean = clean.substring(0, 24);
+        if (clean.length() == 0) clean = GEMINI_TTS_DEFAULT_VOICE;
+        if (ttsVoice == clean) return;
+        ttsVoice = clean;
+        if (!prefs.begin("ciborgue", false)) return;
+        prefs.putString("tts_voice", ttsVoice);
+        prefs.end();
+    }
+
     void saveIdentity(const String& name, const String& room) {
         String cleanName = name;
         String cleanRoom = room;
@@ -178,10 +264,52 @@ public:
     bool isSfxMuted() const         { return sfxMuted; }
     bool isSfxIdleEnabled() const   { return sfxIdleEnabled; }
     bool isFastPathEnabled() const  { return fastPathEnabled; }
+    bool isMicVadEnabled() const    { return micVadEnabled; }
+    uint16_t getMicVadThreshold() const { return micVadThreshold; }
+    uint8_t getWakeThresholdPct() const { return wakeThresholdPct; }
+    float getWakeThreshold() const      { return (float)wakeThresholdPct / 100.0f; }
+    String getTtsVoice() const      { return ttsVoice; }
     String getDeviceId() const      { return deviceId; }
     String getDeviceName() const    { return deviceName; }
     String getDeviceRoom() const    { return deviceRoom; }
     String getMeshKey() const       { return meshKey; }
+    String getDeviceToken() const   { return deviceToken; }
+    String getApPassword() const    { return apPassword; }
+
+    String rotateDeviceToken() {
+        deviceToken = generateRandomHex(32);
+        if (prefs.begin("ciborgue", false)) {
+            prefs.putString("api_token", deviceToken);
+            prefs.end();
+        }
+        return deviceToken;
+    }
+
+    static bool constantTimeEquals(const String& a, const String& b) {
+        const size_t la = a.length();
+        const size_t lb = b.length();
+        const size_t maxLen = (la > lb) ? la : lb;
+        uint8_t diff = (uint8_t)((la != lb) ? 1 : 0);
+        for (size_t i = 0; i < maxLen; ++i) {
+            uint8_t ca = (i < la) ? (uint8_t)a[i] : 0;
+            uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0;
+            diff |= (uint8_t)(ca ^ cb);
+        }
+        return diff == 0 && la > 0;
+    }
+
+    bool validateBearerToken(const String& authHeader) const {
+        if (deviceToken.length() == 0) return false;
+        String h = authHeader;
+        h.trim();
+        if (h.length() <= 7) return false;
+        String prefix = h.substring(0, 7);
+        prefix.toLowerCase();
+        if (prefix != "bearer ") return false;
+        String provided = h.substring(7);
+        provided.trim();
+        return constantTimeEquals(provided, deviceToken);
+    }
 
     bool hasWifiCredentials() const { return wifiSsid.length() > 0; }
     bool hasGeminiKey() const       { return geminiKey.length() > 10; }
@@ -216,6 +344,13 @@ public:
         WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
     }
 
+    void applyPublicDns() {
+        ip_addr_t dns0 = IPADDR4_INIT_BYTES(8, 8, 8, 8);
+        ip_addr_t dns1 = IPADDR4_INIT_BYTES(1, 1, 1, 1);
+        dns_setserver(0, &dns0);
+        dns_setserver(1, &dns1);
+    }
+
     bool connectWifi(unsigned long timeoutMs = WIFI_BOOT_CONNECT_TIMEOUT_MS) {
         if (!hasWifiCredentials()) {
             Serial.println("EVT:LOG=Sem credenciais Wi-Fi salvas na NVS.");
@@ -234,8 +369,13 @@ public:
             backoffMs = 10000UL;
             lastWifiConnected = true;
             apiReachable = true;
-            Serial.printf("EVT:LOG=Wi-Fi conectado! IP: %s (RSSI: %d dBm)\n",
-                          WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            applyPublicDns();
+            if (!bleEnabled) {
+                WiFi.setSleep(WIFI_PS_NONE);
+            }
+            Serial.printf("EVT:LOG=Wi-Fi conectado! IP: %s (RSSI: %d dBm, DNS=%s/%s)\n",
+                          WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                          WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str());
             syncNtpTime();
             return true;
         } else {
@@ -269,6 +409,10 @@ public:
             if (connectedNow) {
                 backoffMs = 10000UL;
                 apiReachable = true;
+                applyPublicDns();
+                if (!bleEnabled) {
+                    WiFi.setSleep(WIFI_PS_NONE);
+                }
                 syncNtpTime();
             }
         }

@@ -20,12 +20,12 @@ PEER_TTL_S = 35.0
 
 
 def _canonical_sig_bytes(payload: dict[str, Any]) -> bytes:
-    body = ""
-    for field in ("message", "emotion", "kind", "mode", "topic"):
+    body_parts = []
+    for field in ("message", "emotion", "kind", "mode", "topic", "choice"):
         val = payload.get(field)
         if val not in (None, ""):
-            body = str(val)
-            break
+            body_parts.append(str(val))
+    body = "|".join(body_parts)
     canonical = "|".join([
         str(payload.get("type") or ""),
         str(payload.get("msg_id") or ""),
@@ -285,13 +285,15 @@ class MeshNetworkManager:
         pkt.update(extra)
         return pkt
 
-    def _forward_to_esp(self, action: str, payload: dict[str, Any]):
+    def _forward_to_esp(self, action: str, payload: dict[str, Any]) -> bool:
         if self.on_send_esp_api:
             body = {"action": action, **payload}
             try:
-                self.on_send_esp_api("/api/mesh", body)
+                res = self.on_send_esp_api("/api/mesh", body)
+                return res is not False
             except Exception as exc:
                 self.logger.debug("mesh", "forward_esp", f"Falha ao encaminhar {action} ao ESP32: {exc}")
+        return False
 
     def discover_peers(self) -> list[dict[str, Any]]:
         pkt = self._new_packet("HELLO", "*", ip="", state="IDLE", emotion="NEUTRAL")
@@ -346,21 +348,31 @@ class MeshNetworkManager:
         self._dialog_turns_used = capped_turns
 
         pkt = self._new_packet("DIALOG_TURN", target_id, turn=1, max_turns=capped_turns, topic=clean_topic)
-        self._send_udp(pkt)
-        self._forward_to_esp(
+        # Se houver ESP32 conectado, delegar exclusivamente via /api/mesh para evitar que o UDP
+        # da bancada (from="bancada-pc") chegue antes e mate o Turno 2 no ESP32 receptor.
+        forwarded = self._forward_to_esp(
             "dialog",
             {"target": target_id, "topic": clean_topic, "max_turns": capped_turns, "msg_id": pkt["msg_id"]},
         )
+        if not forwarded:
+            self._send_udp(pkt)
         if self._virtual_enabled:
             self._emit_log(f"[No Virtual] Dialogo iniciado sobre '{clean_topic}' (limite {capped_turns} turnos).")
         self.logger.info("mesh", "start_dialog", "Dialogo Multi-Ciborgue iniciado", meta={"turns": capped_turns})
         return True, f"Dialogo iniciado (limite {capped_turns} turnos)."
 
     def send_choreo(self, mode: str, target_id: str = "*"):
+        import random
         clean_mode = (mode or "wave_rgb").strip().lower()
-        pkt = self._new_packet("CHOREO", target_id, mode=clean_mode, delay_ms=180)
+        extra: dict[str, Any] = {"mode": clean_mode, "delay_ms": 180}
+        if clean_mode == "rps_game":
+            extra["choice"] = random.choice(["Pedra", "Papel", "Tesoura"])
+        pkt = self._new_packet("CHOREO", target_id, **extra)
         self._send_udp(pkt)
-        self._forward_to_esp("choreo", {"target": target_id, "mode": clean_mode, "msg_id": pkt["msg_id"]})
+        esp_payload = {"target": target_id, "mode": clean_mode, "msg_id": pkt["msg_id"]}
+        if "choice" in extra:
+            esp_payload["choice"] = extra["choice"]
+        self._forward_to_esp("choreo", esp_payload)
         if self._virtual_enabled:
             self._emit_log(f"[No Virtual] Coreografia/jogo executado: {clean_mode}.")
         self.logger.info("mesh", "choreo", f"Coreografia disparada: {clean_mode}", meta={"target": target_id})

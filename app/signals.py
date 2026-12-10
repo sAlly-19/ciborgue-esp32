@@ -6,7 +6,7 @@ class BridgeSignals(QObject):
     state_changed = Signal(str)
     emotion_changed = Signal(str)
     led_changed = Signal(int, int, int, str)
-    say_requested = Signal(str)             # Disparado quando o ESP32 envia EVT:SAY=<texto>
+    say_requested = Signal(str, str)        # (texto, origin="device"|"pc")
     speech_playback_started = Signal(str)   # Disparado no exato ms em que o áudio começa a sair no alto-falante
     telemetry_received = Signal(dict)
     log_message = Signal(str)

@@ -2,6 +2,7 @@
 #include <ArduinoJson.h>
 #include <esp_system.h>
 #include "config.h"
+#include "serial_io.h"
 #include "robot_types.h"
 #include "nvs_config.h"
 #include "led_controller.h"
@@ -21,6 +22,8 @@
 #include "tools_controller.h"
 #include "offline_engine.h"
 #include "gemini_brain.h"
+#include "voice_manager.h"
+#include "ai_job_queue.h"
 #include "wifi_api_server.h"
 
 // Instâncias globais dos subsistemas do Ciborgue
@@ -49,11 +52,28 @@ MeshManager          meshManager(nvsConfig, ledController, displayHal, pomodoroM
 ToolsController      toolsController(ledController, displayHal, nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, personalityManager, alarmManager, cameraManager, meshManager, currentEmotion, activeTimer);
 OfflineCommandEngine offlineEngine(nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, toolsController);
 GeminiBrain          geminiBrain(nvsConfig, memoryManager, toolsController, offlineEngine, sfxSynth, personalityManager);
-WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, cameraManager, meshManager, currentState, currentEmotion, activeTimer);
+VoiceManager         voiceManager(audioHal, nvsConfig, displayHal, sfxSynth, geminiBrain, toolsController, memoryManager, personalityManager, currentState, currentEmotion);
+AiJobQueue           aiJobQueue(geminiBrain, displayHal, ledController, memoryManager, captivePortal, currentState, currentEmotion);
+WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, cameraManager, meshManager, voiceManager, aiJobQueue, currentState, currentEmotion, activeTimer);
 
-// Buffer Serial assíncrono não-bloqueante
-static char serialBuffer[1024];
+void speakOutLoud(const String& text) {
+    String clean = text;
+    clean.replace("\n", " ");
+    clean.trim();
+    if (clean.length() == 0) return;
+    if (clean.length() > CMD_SAY_MAX_LEN) clean = clean.substring(0, CMD_SAY_MAX_LEN);
+    serialPrintf("EVT:SAY=%s\n", clean.c_str());
+    voiceManager.enqueueSpeak(clean);
+}
+
+void triggerPhysicalVoiceListen() {
+    voiceManager.triggerListenNow();
+}
+
+// Buffer Serial assíncrono não-bloqueante (4 KB, limite de comando 2 KB)
+static char serialBuffer[SERIAL_RX_BUF_SIZE];
 static size_t serialPos = 0;
+static bool serialLineOverflow = false;
 static unsigned long lastTelemetryMillis = 0;
 static unsigned long alertStartMillis = 0;
 static unsigned long lastTimerSyncMillis = 0;
@@ -95,6 +115,18 @@ void onPortalStateChanged(bool active) {
 
 void notifyUserActivity() {
     powerManager.registerActivity();
+}
+
+bool isRobotSleeping() {
+    return powerManager.isSleepingOrPending();
+}
+
+bool hasExplicitEmotionActive() {
+    return personalityManager.hasActiveExplicitEmotion();
+}
+
+void scheduleSleepyPetRestore(unsigned long holdMs) {
+    powerManager.scheduleSleepyFaceRestore(holdMs);
 }
 
 void ensureHttpServerReady() {
@@ -165,10 +197,7 @@ bool handlePriorityTapAction() {
 void setRobotState(RobotState newState) {
     currentState = newState;
     displayHal.setState(newState);
-    if (newState != STATE_CUSTOM && newState != STATE_IDLE) {
-        ledController.setStateMode();
-    }
-    Serial.printf("EVT:STATE=%s\n", stateToString(newState));
+    serialPrintf("EVT:STATE=%s\n", stateToString(newState));
 }
 
 void setRobotEmotion(FaceEmotion newEmotion) {
@@ -176,7 +205,7 @@ void setRobotEmotion(FaceEmotion newEmotion) {
     personalityManager.trackReaction(newEmotion, powerManager.getStage() == PWR_AWAKE);
     currentEmotion = newEmotion;
     displayHal.setEmotion(newEmotion);
-    Serial.printf("EVT:EMOTION=%s\n", emotionToString(newEmotion));
+    serialPrintf("EVT:EMOTION=%s\n", emotionToString(newEmotion));
     if (!changed) return;
     switch (newEmotion) {
         case EMO_WHISTLING:    sfxSynth.play(SFX_WHISTLE); break;
@@ -228,6 +257,12 @@ void sendTelemetryPacket() {
     doc["sfx_mute"]      = nvsConfig.isSfxMuted();
     doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
     doc["sfx_idle"]      = nvsConfig.isSfxIdleEnabled();
+    doc["mic_vad"]       = nvsConfig.isMicVadEnabled();
+    doc["wake_thresh"]   = nvsConfig.getWakeThresholdPct();
+    doc["mic_rms"]       = voiceManager.getLastMicRms();
+    doc["mic_listening"] = voiceManager.isListening();
+    doc["tts_voice"]     = nvsConfig.getTtsVoice();
+    doc["tts_speaking"]  = voiceManager.isSpeaking();
     doc["fast_path"]     = nvsConfig.isFastPathEnabled();
     doc["tft_brightness"] = nvsConfig.getTftBrightness();
     doc["ble_enabled"] = nvsConfig.isBleEnabled();
@@ -252,7 +287,7 @@ void sendTelemetryPacket() {
 
     String out;
     serializeJson(doc, out);
-    Serial.printf("EVT:TELEMETRY=%s\n", out.c_str());
+    serialWriteLine("EVT:TELEMETRY=" + out);
 }
 
 // Task FreeRTOS dedicada à animação com intervalo alvo de 16 ms
@@ -267,8 +302,8 @@ void animTask(void* pvParameters) {
         const TickType_t frameStart = xTaskGetTickCount();
         ledController.update(currentState);
         displayHal.update();
-        const TickType_t frameTicks = pdMS_TO_TICKS(16);
-        const TickType_t minYieldTicks = pdMS_TO_TICKS(4);
+        const TickType_t frameTicks = pdMS_TO_TICKS((currentState == STATE_SPEAK) ? 33 : 16);
+        const TickType_t minYieldTicks = pdMS_TO_TICKS((currentState == STATE_SPEAK) ? 10 : 5);
         const TickType_t elapsed = xTaskGetTickCount() - frameStart;
         const TickType_t waitTicks = (elapsed + minYieldTicks < frameTicks) ? (frameTicks - elapsed) : minYieldTicks;
         vTaskDelay(waitTicks);
@@ -314,6 +349,15 @@ void processSerialCommand(String cmd) {
     if (cmd == "CMD:WAKE") {
         powerManager.registerActivity();
         sfxSynth.play(SFX_WAKE);
+        return;
+    }
+    if (cmd == "CMD:GET_TOKEN") {
+        serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
+        serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
+        return;
+    }
+    if (cmd == "CMD:PET") {
+        touchSensor.triggerPetReaction(true);
         return;
     }
 
@@ -467,26 +511,16 @@ void processSerialCommand(String cmd) {
         return;
     }
 
-    // 5. Entrada de Voz / Texto do Usuário para o Cérebro (Fast-Path -> Gemini -> Fallback Offline)
+    // 5. Entrada de Voz / Texto do Usuário para o Cérebro (Assíncrona via AiWorkerTask — nunca bloqueia loop)
     if (cmd.startsWith("MIC:")) {
         String pergunta = cmd.substring(4);
         pergunta.trim();
         if (pergunta.length() == 0) return;
 
-        if (displayHal.isDeskClockActive()) {
-            setDeskClockMode(false);
+        uint32_t jobId = aiJobQueue.enqueue(pergunta, "serial");
+        if (jobId == 0) {
+            serialWriteLine("ERR:AI_QUEUE_FULL");
         }
-        setRobotState(STATE_THINK);
-
-        String resposta = geminiBrain.ask(pergunta);
-        resposta.replace("\n", " ");
-        resposta.trim();
-
-        if (!captivePortal.isActive() && currentState == STATE_THINK) {
-            setRobotState(STATE_IDLE);
-        }
-        Serial.printf("EVT:SAY=%s\n", resposta.c_str());
-        sendTelemetryPacket();
         return;
     }
 
@@ -552,7 +586,7 @@ void processSerialCommand(String cmd) {
             goal = payload.substring(s2 + 1);
         }
         String msg = pomodoroManager.start(fMin, bMin, goal);
-        Serial.printf("EVT:SAY=%s\n", msg.c_str());
+        speakOutLoud(msg);
         return;
     }
     if (cmd == "CMD:POMO_STOP") {
@@ -705,6 +739,72 @@ void processSerialCommand(String cmd) {
         return;
     }
 
+    // 9E. Comandos Diretos de Áudio Físico, Microfone INMP441, VAD e TTS
+    if (cmd == "CMD:LISTEN") {
+        voiceManager.triggerListenNow();
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd == "CMD:AUDIO_TEST") {
+        voiceManager.runSpeakerDiagnostic();
+        return;
+    }
+    if (cmd == "CMD:MIC_TEST") {
+        voiceManager.runMicDiagnostic();
+        return;
+    }
+    if (cmd.startsWith("CMD:MIC_VAD=")) {
+        nvsConfig.saveMicVadEnabled(cmd.substring(12).toInt() != 0);
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:MIC_THRESH=")) {
+        nvsConfig.saveMicVadThreshold(cmd.substring(15).toInt());
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:WAKE_THRESH=")) {
+        nvsConfig.saveWakeThresholdPct(cmd.substring(16).toInt());
+        serialPrintf("EVT:LOG=[Wake] Sensibilidade atualizada: %u%%\n", (unsigned)nvsConfig.getWakeThresholdPct());
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:TTS_VOICE=")) {
+        nvsConfig.saveTtsVoice(cmd.substring(14));
+        sendTelemetryPacket();
+        return;
+    }
+    if (cmd.startsWith("CMD:SPEAK=") || cmd.startsWith("CMD:SAY=")) {
+        const size_t prefixLen = cmd.startsWith("CMD:SAY=") ? 8U : 10U;
+        String txt = cmd.substring(prefixLen);
+        txt.trim();
+        if (txt.length() > CMD_SAY_MAX_LEN) {
+            txt = txt.substring(0, CMD_SAY_MAX_LEN);
+        }
+        if (txt.length() > 0) {
+            displayHal.setSubtitle(txt);
+            speakOutLoud(txt);
+        }
+        return;
+    }
+    if (cmd == "CMD:GET_TOKEN") {
+        serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
+        serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
+        return;
+    }
+    if (cmd == "CMD:PET") {
+        touchSensor.triggerPetReaction(true);
+        return;
+    }
+    if (cmd.startsWith("CMD:LIVE_TEST=")) {
+        String txt = cmd.substring(14);
+        txt.trim();
+        if (txt.length() > 0) {
+            voiceManager.triggerLiveTextTest(txt);
+        }
+        return;
+    }
+
     // 10. Controle de Estado
     if (cmd.startsWith("STATE:") || cmd.startsWith("CMD:STATE=")) {
         int idx = cmd.indexOf(':') != -1 && !cmd.startsWith("CMD:") ? cmd.indexOf(':') + 1 : cmd.indexOf('=') + 1;
@@ -722,7 +822,9 @@ void processSerialCommand(String cmd) {
     if (cmd.startsWith("CMD:EMOTION=") || cmd.startsWith("EMOTION:")) {
         int idx = cmd.indexOf('=') != -1 ? cmd.indexOf('=') + 1 : cmd.indexOf(':') + 1;
         String emo = cmd.substring(idx);
-        setRobotEmotion(stringToEmotion(emo));
+        FaceEmotion parsed = stringToEmotion(emo);
+        personalityManager.pinManualEmotion(parsed);
+        setRobotEmotion(parsed);
         return;
     }
 
@@ -762,7 +864,9 @@ void processSerialCommand(String cmd) {
 }
 
 void setup() {
+    Serial.setRxBufferSize(SERIAL_RX_BUF_SIZE);
     Serial.begin(SERIAL_BAUD_RATE);
+    serialIoInit();
     delay(300);
 
     Serial.println("\n==============================================");
@@ -789,11 +893,16 @@ void setup() {
                   (unsigned)(ESP.getFreePsram() / 1024));
 
     nvsConfig.begin();
+    serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
+    serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
+    bleSettings.releaseBtMemoryIfDisabled();
     ledController.begin();
     const uint8_t bootBrightness = safeBootMode ? min(uint8_t{90}, nvsConfig.getTftBrightness()) : nvsConfig.getTftBrightness();
     displayHal.begin(bootBrightness);
     audioHal.begin();
     sfxSynth.begin();
+    voiceManager.begin();
+    aiJobQueue.begin();
     memoryManager.begin();
     touchSensor.begin();
     personalityManager.begin();
@@ -803,8 +912,8 @@ void setup() {
 
     sfxSynth.play(SFX_BOOT);
 
-    // Inicia task de animação em segundo plano no Core 0
-    xTaskCreatePinnedToCore(animTask, "AnimTask", 8192, NULL, 1, NULL, 0);
+    // Inicia task de animação em segundo plano no Core 1 (deixa Core 0 livre para Wi-Fi e áudio I2S)
+    xTaskCreatePinnedToCore(animTask, "AnimTask", 8192, NULL, 1, NULL, 1);
 
     if (safeBootMode) {
         Serial.println("EVT:LOG=Modo Seguro ativado apos resets anormais consecutivos: Portal Cativo automatico e BLE adiados.");
@@ -838,18 +947,27 @@ void setup() {
 }
 
 void loop() {
-    // 1. Leitura Serial assíncrona caractere a caractere (zero bloqueio)
+    // 1. Leitura Serial assíncrona caractere a caractere (buffer 4 KB, limite 2 KB sem truncar silenciosamente)
     while (Serial.available() > 0) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
-            if (serialPos > 0) {
+            if (serialLineOverflow) {
+                serialPos = 0;
+                serialLineOverflow = false;
+                serialWriteLine("ERR:CMD_TOO_LONG");
+            } else if (serialPos > 0) {
                 serialBuffer[serialPos] = '\0';
                 String line(serialBuffer);
                 serialPos = 0;
                 processSerialCommand(line);
             }
-        } else if (serialPos < sizeof(serialBuffer) - 1) {
-            serialBuffer[serialPos++] = c;
+        } else if (!serialLineOverflow) {
+            if (serialPos < SERIAL_MAX_CMD_LEN && serialPos < sizeof(serialBuffer) - 1) {
+                serialBuffer[serialPos++] = c;
+            } else {
+                serialLineOverflow = true;
+                serialPos = 0;
+            }
         }
     }
 
@@ -869,7 +987,7 @@ void loop() {
             alertStartMillis = now;
             String msg = "Atenção! O seu timer terminou: " + finishedLabel;
             Serial.println("EVT:TIMER=0,");
-            Serial.printf("EVT:SAY=%s\n", msg.c_str());
+            speakOutLoud(msg);
             sendTelemetryPacket();
         } else if ((now - lastTimerSyncMillis) >= 1000UL) {
             lastTimerSyncMillis = now;
@@ -881,8 +999,10 @@ void loop() {
 
     if (currentState == STATE_ALERT && !alarmManager.isRinging() && alertStartMillis > 0 && (millis() - alertStartMillis > 6000)) {
         alertStartMillis = 0;
-        setRobotState(captivePortal.isActive() ? STATE_PORTAL : STATE_IDLE);
-        setRobotEmotion(EMO_NEUTRAL);
+        if (!voiceManager.isListening()) {
+            setRobotState(captivePortal.isActive() ? STATE_PORTAL : STATE_IDLE);
+            setRobotEmotion(EMO_NEUTRAL);
+        }
     }
 
     // 3. Sensores, Alarmes, Personalidade, Pomodoro, Sono Inteligente e Portal Cativo
@@ -926,7 +1046,8 @@ void loop() {
         rtcAbnormalResetCount = 0;
     }
 
-    if (millis() - lastTelemetryMillis > 5000) {
+    if (gTelemetryPending || (millis() - lastTelemetryMillis > 5000)) {
+        gTelemetryPending = false;
         lastTelemetryMillis = millis();
         sendTelemetryPacket();
     }

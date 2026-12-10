@@ -19,6 +19,7 @@
 
 extern void notifyUserActivity();
 extern void setRobotEmotion(FaceEmotion newEmotion);
+extern void speakOutLoud(const String& text);
 
 struct CameraProfile {
     String id;
@@ -588,7 +589,7 @@ public:
         sfx.play(SFX_ALERT);
         startViewUrl(id, camName, snapshotUrl, "SENTINELA", cleanSummary, CAM_ALERT_TIMEOUT_MS);
         emitCamEvent("SENTINELA", camName, cleanSummary);
-        Serial.printf("EVT:SAY=Alerta na camera %s! %s\n", camName.c_str(), cleanSummary.c_str());
+        speakOutLoud(String("Alerta na camera ") + camName + "! " + cleanSummary);
     }
 
     void setSentinelEnabled(bool enabled) {

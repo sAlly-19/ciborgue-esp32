@@ -530,6 +530,26 @@ class CameraBridgeService:
             "resolved_url": str(cam_data.get("resolved_url", "")).strip(),
         }
 
+        with self._lock:
+            existing = next((dict(c) for c in self._cameras if c.get("id") == cam_id), None)
+
+        if existing:
+            if not item["password"] and existing.get("password"):
+                item["password"] = existing["password"]
+            same_endpoint = (
+                item["ip"] == existing.get("ip", "")
+                and item["username"] == existing.get("username", "")
+                and item["password"] == existing.get("password", "")
+                and item["custom_url"] == existing.get("custom_url", "")
+                and item["port_http"] == existing.get("port_http", 80)
+                and item["port_rtsp"] == existing.get("port_rtsp", 554)
+            )
+            if same_endpoint and not item["resolved_url"] and existing.get("resolved_url"):
+                item["resolved_url"] = existing["resolved_url"]
+                item["mode"] = existing.get("mode", item["mode"])
+                if existing.get("rtsp_transport"):
+                    item["rtsp_transport"] = existing["rtsp_transport"]
+
         custom_low = item["custom_url"].lower()
         if custom_low == "test://pattern":
             item["mode"] = "PC_BRIDGE_TEST"
@@ -562,8 +582,6 @@ class CameraBridgeService:
         with self._lock:
             idx = next((i for i, c in enumerate(self._cameras) if c.get("id") == cam_id), -1)
             if idx >= 0:
-                if not item["password"] and self._cameras[idx].get("password"):
-                    item["password"] = self._cameras[idx]["password"]
                 self._cameras[idx] = item
             else:
                 self._cameras.append(item)

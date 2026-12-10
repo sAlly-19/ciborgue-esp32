@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import secrets
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -53,6 +55,7 @@ class SecureLocalStore:
             "version": 1,
             "mesh_key_enc": "",
             "bridge_token_enc": "",
+            "device_token_enc": "",
             "cameras": [],
         }
 
@@ -69,8 +72,15 @@ class SecureLocalStore:
             return self._empty_state()
 
     def save(self, data: dict[str, Any]):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            self._lock = threading.RLock()
+            lock = self._lock
+        with lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.path)
 
     def _protect_safe(self, plain: str) -> str:
         if not plain:
@@ -115,6 +125,7 @@ class SecureLocalStore:
                 "mode": str(cam.get("mode", "ESP32_DIRECT_JPEG")).strip(),
                 "port_http": int(cam.get("port_http", 80) or 80),
                 "port_rtsp": int(cam.get("port_rtsp", 554) or 554),
+                "rtsp_transport": str(cam.get("rtsp_transport", "tcp") or "tcp").strip().lower(),
                 "sentinel": bool(cam.get("sentinel", False)),
                 "patrol_included": bool(cam.get("patrol_included", True)),
                 "custom_url": str(cam.get("custom_url", "")).strip(),
@@ -144,3 +155,17 @@ class SecureLocalStore:
         data["bridge_token_enc"] = self._protect_safe(token)
         self.save(data)
         return token
+
+    def get_device_token(self) -> str:
+        return self._unprotect_safe(str(self.load().get("device_token_enc", "") or ""))
+
+    def set_device_token(self, token: str):
+        clean = (token or "").strip()
+        if not clean:
+            return
+        if self.get_device_token() == clean:
+            return
+        data = self.load()
+        data["device_token_enc"] = self._protect_safe(clean)
+        self.save(data)
+        self.logger.info("secure_store", "set_device_token", "DEVICE_TOKEN salvo no cofre DPAPI")

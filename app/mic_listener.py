@@ -180,7 +180,7 @@ class MicrophoneListener:
                 ]
             }]
         }
-        for model_name in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"):
+        for model_name in ("gemini-3.1-flash-lite", "gemini-3-flash-preview"):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}"
             r = requests.post(url, json=payload, timeout=6)
             if r.status_code == 200:
@@ -214,14 +214,15 @@ class MicrophoneListener:
                 play_sfx_async("wake")
 
                 comando = texto_lower
+                import re
                 for w in WAKE_WORDS:
-                    comando = comando.replace(w, "").strip(" ,.!?")
+                    comando = re.sub(rf"\b{re.escape(w)}\b", "", comando, flags=re.IGNORECASE).strip(" ,.!?")
 
                 if len(comando) <= 2 and wake_matched:
                     self.continuous_window_until = time.time() + 9.0
                     self.signals.conv_window_changed.emit(self.continuous_window_until)
                     self.send_serial("CMD:STATE=LISTEN")
-                    self.signals.say_requested.emit("Oi! Estou te ouvindo, pode mandar!")
+                    self.signals.say_requested.emit("Oi! Estou te ouvindo, pode mandar!", "pc")
                     return
 
                 final_cmd = comando if wake_matched else texto

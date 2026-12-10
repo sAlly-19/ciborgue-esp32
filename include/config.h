@@ -10,7 +10,7 @@
 #define ENABLE_PHYSICAL_DISPLAY 1   // 1 = Ativa Tela Estardyn 2.01" TFT 240x296 (JD9853 SPI)
 #endif
 #ifndef ENABLE_PHYSICAL_AUDIO
-#define ENABLE_PHYSICAL_AUDIO   0   // 1 = Ativa Microfone INMP441 + Amplificador MAX98357A (I2S)
+#define ENABLE_PHYSICAL_AUDIO   1   // 1 = Ativa Microfone INMP441 + Amplificador MAX98357A (I2S)
 #endif
 #ifndef ENABLE_TOUCH_SENSOR
 #define ENABLE_TOUCH_SENSOR     1   // 1 = Ativa Sensor Touch Capacitivo Nativo no GPIO 1 (Carinho na Cabeça)
@@ -61,6 +61,13 @@
 // 3. PARÂMETROS DE REDE, NTP E IA GEMINI
 // ============================================================================
 #define SERIAL_BAUD_RATE    115200
+#define SERIAL_RX_BUF_SIZE  4096
+#define SERIAL_MAX_CMD_LEN  2048
+#define CMD_SAY_MAX_LEN     320
+#define HTTP_MAX_BODY_BYTES 8192
+#define HTTP_RATE_LIMIT_RPS 10
+#define PORTAL_AUTO_CLOSE_MS (10UL * 60UL * 1000UL)
+#define AI_JOB_DEADLINE_MS  12000UL
 #define NTP_SERVER_1        "pool.ntp.org"
 #define NTP_SERVER_2        "time.nist.gov"
 #define GMT_OFFSET_SEC      (-3 * 3600) // Horário de Brasília (UTC-3)
@@ -81,6 +88,19 @@
 #define SFX_SAMPLE_RATE              16000
 #define SFX_IDLE_MIN_MS              120000UL                // 2 min mínimo entre chirps ociosos
 #define SFX_IDLE_MAX_MS              240000UL                // 4 min máximo entre chirps ociosos
+
+#define VOICE_SAMPLE_RATE            16000
+#define VOICE_MAX_RECORD_SEC         4
+#define VOICE_PREROLL_MS             700
+#define VOICE_SILENCE_STOP_MS        650
+#define VOICE_ECHO_GUARD_MS          350
+#define VOICE_VAD_DEFAULT_THRESH     480
+#define VOICE_WAKE_DEFAULT_THRESH_PCT 75
+#define GEMINI_LIVE_MODEL            "gemini-3.8-live"
+#define LIVE_SESSION_IDLE_MS         8000UL
+#define LIVE_CHUNK_SAMPLES           640
+#define GEMINI_TTS_MODEL             "gemini-3.8-flash-lite-tts"
+#define GEMINI_TTS_DEFAULT_VOICE     "Puck"
 
 #define GEMINI_CONNECT_TIMEOUT_MS    5500
 #define GEMINI_CIRCUIT_OPEN_MS       60000UL

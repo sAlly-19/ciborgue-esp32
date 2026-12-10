@@ -20,6 +20,7 @@
 
 extern void setRobotEmotion(FaceEmotion newEmotion);
 extern void notifyUserActivity();
+extern void speakOutLoud(const String& text);
 
 struct MeshPeer {
     String id;
@@ -88,15 +89,19 @@ private:
     }
 
     static String extractSigBody(JsonObjectConst pkt) {
-        const char* fields[] = {"message", "emotion", "kind", "mode", "topic"};
+        const char* fields[] = {"message", "emotion", "kind", "mode", "topic", "choice"};
+        String out;
         for (const char* f : fields) {
             JsonVariantConst v = pkt[f];
             if (!v.isNull()) {
                 String s = v.as<String>();
-                if (s.length() > 0) return s;
+                if (s.length() > 0) {
+                    if (out.length() > 0) out += "|";
+                    out += s;
+                }
             }
         }
-        return "";
+        return out;
     }
 
     String computeSig(JsonObjectConst pkt) const {
@@ -307,6 +312,7 @@ private:
     }
 
     void executeEmotionChain(const String& emoStr) {
+        notifyUserActivity();
         FaceEmotion emo = stringToEmotion(emoStr);
         setRobotEmotion(emo);
         switch (emo) {
@@ -343,7 +349,7 @@ private:
         serializeJson(w, wOut);
         Serial.printf("EVT:WIDGET=%s\n", wOut.c_str());
 
-        Serial.printf("EVT:SAY=Recado de %s: %s\n", cleanFrom.c_str(), cleanMsg.c_str());
+        speakOutLoud(String("Recado de ") + cleanFrom + ": " + cleanMsg);
     }
 
     void executeSquadSync(const String& kind, JsonObjectConst pkt) {
@@ -353,7 +359,7 @@ private:
             int focus = data["focus"] | (pkt["focus"] | 25);
             int brk = data["break"] | (pkt["break"] | 5);
             String msg = pomodoro.start(focus, brk, "Squad Foco");
-            Serial.printf("EVT:SAY=%s\n", msg.c_str());
+            speakOutLoud(msg);
         } else if (kind == "alarm_stop") {
             alarms.stopRinging();
             Serial.println("EVT:LOG=[Mesh] Alarmes silenciados via Squad Sync.");
@@ -364,7 +370,7 @@ private:
             setRobotEmotion(EMO_SURPRISED);
             sfx.play(SFX_ALERT);
             display.showIntercomWidget("ALERTA LAN", txt, 8000UL);
-            Serial.printf("EVT:SAY=Alerta na rede: %s\n", txt.c_str());
+            speakOutLoud(String("Alerta na rede: ") + txt);
         }
     }
 
@@ -635,7 +641,8 @@ public:
             pkt["topic"] = topic;
             sendUdpPacket(pkt, target);
 
-            if (isTargetForMe(target)) {
+            // Nao auto-dispara dialogo no proprio remetente quando ja existem colegas na rede
+            if (isTargetForMe(target) && peers.empty()) {
                 pendingDialog.active = true;
                 pendingDialog.fromId = target;
                 pendingDialog.fromName = nvs.getDeviceName();
@@ -713,31 +720,64 @@ public:
             if (removed) emitPeersPacket();
         }
 
-        if (pendingDialog.active) {
-            PendingMeshDialog d = pendingDialog;
+        if (pendingDialog.active && !dialogTaskRunning) {
+            PendingMeshDialog* ctx = new PendingMeshDialog(pendingDialog);
             pendingDialog.active = false;
-            String reply;
-            if (dialogResponder) {
-                reply = dialogResponder(d.fromName, d.topic, d.prevMsg, d.turn, d.maxTurns);
-            } else {
-                reply = String("Oi ") + d.fromName + "! Por aqui tudo tranquilo falando sobre " + d.topic + ".";
+            dialogTaskRunning = true;
+            struct DialogArg {
+                MeshManager* self;
+                PendingMeshDialog* d;
+            };
+            DialogArg* arg = new DialogArg{this, ctx};
+            auto entry = [](void* raw) {
+                DialogArg* a = static_cast<DialogArg*>(raw);
+                MeshManager* self = a->self;
+                PendingMeshDialog d = *(a->d);
+                delete a->d;
+                delete a;
+                self->runAsyncDialogTurn(d);
+                self->dialogTaskRunning = false;
+                vTaskDelete(nullptr);
+            };
+            if (xTaskCreatePinnedToCore(entry, "MeshDialogTask", 10240, arg, 1, nullptr, 1) != pdPASS) {
+                delete ctx;
+                delete arg;
+                dialogTaskRunning = false;
             }
-            reply.replace("\n", " ");
-            reply.trim();
-            if (reply.length() > 160) reply = reply.substring(0, 160);
+        }
+    }
 
-            if (reply.length() > 0) {
-                executeIntercom(nvs.getDeviceName(), reply);
-                if (d.turn < d.maxTurns) {
-                    JsonDocument nextPkt;
-                    nextPkt["type"] = "DIALOG_TURN";
-                    nextPkt["turn"] = d.turn + 1;
-                    nextPkt["max_turns"] = d.maxTurns;
-                    nextPkt["topic"] = d.topic;
-                    nextPkt["message"] = reply;
-                    String nextTarget = (d.fromId.length() > 0 && d.fromId != nvs.getDeviceId()) ? d.fromId : String("*");
-                    sendUdpPacket(nextPkt, nextTarget);
-                }
+private:
+    volatile bool dialogTaskRunning = false;
+
+    void runAsyncDialogTurn(const PendingMeshDialog& d) {
+        notifyUserActivity();
+        String reply;
+        if (dialogResponder) {
+            reply = dialogResponder(d.fromName, d.topic, d.prevMsg, d.turn, d.maxTurns);
+        } else {
+            reply = String("Oi ") + d.fromName + "! Por aqui tudo tranquilo falando sobre " + d.topic + ".";
+        }
+        reply.replace("\n", " ");
+        reply.trim();
+        if (reply.length() > 160) reply = reply.substring(0, 160);
+
+        if (reply.length() > 0) {
+            String header = (d.fromName.length() > 0 && d.fromName != nvs.getDeviceName())
+                                ? d.fromName
+                                : String("Dialogo LAN");
+            display.showIntercomWidget(header, reply, 9000UL);
+            sfx.play(SFX_WAKE);
+            speakOutLoud(reply);
+            if (d.turn < d.maxTurns) {
+                JsonDocument nextPkt;
+                nextPkt["type"] = "DIALOG_TURN";
+                nextPkt["turn"] = d.turn + 1;
+                nextPkt["max_turns"] = d.maxTurns;
+                nextPkt["topic"] = d.topic;
+                nextPkt["message"] = reply;
+                String nextTarget = (d.fromId.length() > 0 && d.fromId != nvs.getDeviceId()) ? d.fromId : String("*");
+                sendUdpPacket(nextPkt, nextTarget);
             }
         }
     }

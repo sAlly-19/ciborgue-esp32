@@ -96,11 +96,14 @@ private:
             renderChirp(notes[i].f0, notes[i].f1, notes[i].durSec,
                         notes[i].vibHz, notes[i].vibDepth, gain);
         }
-        audio.clearTxDma();
     }
 
     void renderRequest(const SfxRequest& req) {
         Serial.printf("EVT:SFX=%s\n", sfxKindToString(req.kind));
+        if (!audio.lockTx(pdMS_TO_TICKS(800))) {
+            return;
+        }
+        audio.setTxSampleRate(SFX_SAMPLE_RATE);
 
         switch (req.kind) {
             case SFX_BOOT: {
@@ -329,6 +332,8 @@ private:
             case SFX_COUNT:
                 break;
         }
+        audio.clearTxDma();
+        audio.unlockTx();
     }
 
     static void sfxTaskEntry(void* arg) {

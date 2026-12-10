@@ -117,6 +117,10 @@ class OpsPage(QWidget):
             if selected in ("Todos", cat):
                 self.txt_log.append(line)
 
+    def clear_logs(self):
+        self._entries.clear()
+        self.txt_log.clear()
+
     def append_plain_note(self, prefix: str, message: str, category: str = "Sistema"):
         safe_p = html.escape(prefix)
         safe_m = html.escape(message)

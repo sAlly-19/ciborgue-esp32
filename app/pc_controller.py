@@ -1,10 +1,12 @@
 import os
+import re
 import ctypes
 import shutil
 import urllib.parse
 import webbrowser
 import subprocess
 import threading
+from pathlib import Path
 
 from app.signals import BridgeSignals
 
@@ -35,10 +37,10 @@ class MEMORYSTATUSEX(ctypes.Structure):
 
 class SYSTEM_POWER_STATUS(ctypes.Structure):
     _fields_ = [
-        ("ACLineStatus", ctypes.c_byte),
-        ("BatteryFlag", ctypes.c_byte),
-        ("BatteryLifePercent", ctypes.c_byte),
-        ("SystemStatusFlag", ctypes.c_byte),
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
         ("BatteryLifeTime", ctypes.c_ulong),
         ("BatteryFullLifeTime", ctypes.c_ulong),
     ]
@@ -86,7 +88,8 @@ class PcController:
 
         pwr = SYSTEM_POWER_STATUS()
         ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(pwr))
-        bat_pct = int(pwr.BatteryLifePercent) if pwr.BatteryLifePercent <= 100 else None
+        has_battery = (pwr.BatteryFlag & 128) == 0 and pwr.BatteryFlag != 255
+        bat_pct = int(pwr.BatteryLifePercent) if (has_battery and 0 <= pwr.BatteryLifePercent <= 100) else None
 
         return {
             "ram_pct": ram_used_pct,
@@ -140,33 +143,72 @@ class PcController:
                 self.signals.log_message.emit(f"<b>[PC Control]</b> Volume do PC ajustado para ~{lvl}%.")
 
             elif action == "open_app":
-                app_key = param.lower()
-                app_map = {
-                    "vscode": "code",
-                    "vs code": "code",
-                    "code": "code",
-                    "chrome": "start chrome",
-                    "navegador": "start chrome",
-                    "edge": "start msedge",
-                    "bloco de notas": "notepad",
-                    "notepad": "notepad",
-                    "calculadora": "calc",
-                    "calc": "calc",
-                    "explorer": "explorer",
-                    "arquivos": "explorer",
-                    "spotify": "start spotify:",
-                    "discord": "start discord:",
-                    "cmd": "start cmd",
-                    "terminal": "start powershell",
-                    "gerenciador de tarefas": "taskmgr",
-                    "taskmgr": "taskmgr",
+                app_key = param.lower().strip()
+                if not app_key:
+                    return
+                if re.search(r'[&|;><`$\r\n]', param):
+                    self.signals.log_message.emit(
+                        f"<b>[PC Control]</b> Bloqueado por seguranca (caracteres invalidos em open_app): <b>{param}</b>"
+                    )
+                    return
+
+                app_argv_map = {
+                    "vscode": ["code"],
+                    "vs code": ["code"],
+                    "code": ["code"],
+                    "chrome": ["chrome.exe"],
+                    "navegador": ["chrome.exe"],
+                    "edge": ["msedge.exe"],
+                    "bloco de notas": ["notepad.exe"],
+                    "notepad": ["notepad.exe"],
+                    "calculadora": ["calc.exe"],
+                    "calc": ["calc.exe"],
+                    "explorer": ["explorer.exe"],
+                    "arquivos": ["explorer.exe"],
+                    "cmd": ["cmd.exe"],
+                    "terminal": ["powershell.exe"],
+                    "gerenciador de tarefas": ["taskmgr.exe"],
+                    "taskmgr": ["taskmgr.exe"],
                 }
-                cmd_str = app_map.get(app_key, f"start {param}")
-                subprocess.Popen(cmd_str, shell=True)
-                self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo aplicativo: <b>{param}</b>")
+                uri_scheme_map = {
+                    "spotify": "spotify:",
+                    "discord": "discord:",
+                }
+
+                if app_key in uri_scheme_map:
+                    os.startfile(uri_scheme_map[app_key])
+                    self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo aplicativo: <b>{param}</b>")
+                elif app_key in app_argv_map:
+                    argv = list(app_argv_map[app_key])
+                    resolved = shutil.which(argv[0])
+                    if resolved:
+                        argv[0] = resolved
+                    subprocess.Popen(argv, shell=False, creationflags=creationflags)
+                    self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo aplicativo: <b>{param}</b>")
+                else:
+                    candidate = Path(param)
+                    if (
+                        candidate.is_absolute()
+                        and candidate.exists()
+                        and candidate.is_file()
+                        and candidate.suffix.lower() in (".exe", ".lnk")
+                    ):
+                        os.startfile(str(candidate))
+                        self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo executavel validado: <b>{candidate.name}</b>")
+                    else:
+                        self.signals.log_message.emit(
+                            f"<b>[PC Control]</b> Aplicativo nao permitido na whitelist: <b>{param}</b>"
+                        )
 
             elif action == "open_url":
-                url = param if param.startswith("http") else f"https://{param}"
+                raw_url = param.strip()
+                url = raw_url if "://" in raw_url else f"https://{raw_url}"
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                    self.signals.log_message.emit(
+                        f"<b>[PC Control]</b> URL bloqueada (apenas http/https permitidos): <b>{param}</b>"
+                    )
+                    return
                 webbrowser.open(url)
                 self.signals.log_message.emit(f"<b>[PC Control]</b> Abrindo URL: <b>{url}</b>")
 
@@ -224,7 +266,7 @@ class PcController:
                     "action": "Diagnóstico do PC",
                     "param": f"RAM: {diag['ram_pct']}% | C: {diag['c_free_gb']}GB | D: {diag['d_free_gb']}GB"
                 })
-                self.signals.say_requested.emit(summary)
+                self.signals.say_requested.emit(summary, "pc")
 
         except Exception as e:
             self.signals.log_message.emit(f"[PC Control] Erro ao executar ação ({action}): {e}")

@@ -491,51 +491,72 @@ class FaceCanvas296x240(QWidget):
         self.emotion = emotion
         self._apply_emotion_pose(emotion, impulse=True)
         sound = EXPRESSION_SOUNDS.get(emotion)
-        if changed and sound and not self.telemetry.get("sfx_mute") and not self.telemetry.get("sfx_physical"):
-            volume = self.telemetry.get("sfx_vol", 75)
-            if isinstance(volume, (int, float)) and volume > 0:
-                play_sfx_async(sound, min(100, volume) / 100)
+        if changed and sound:
+            self._maybe_play_pc_sfx(sound)
         if emotion == "HAPPY":
             if self.state not in ("THINK", "LISTEN"):
                 self.sp_tilt.set(random.choice([-4.5, 4.5]), impulse=1.6)
             self._spawn_particles("star", 6)
-            play_sfx_async("happy")
+            if changed:
+                self._maybe_play_pc_sfx("happy")
         elif emotion == "LOVE":
             self.sp_tilt.set(5.5, impulse=1.5)
             self._spawn_particles("heart", 8)
-            play_sfx_async("love")
+            if changed:
+                self._maybe_play_pc_sfx("love")
         elif emotion == "WINK":
             self.sp_tilt.set(-7.0, impulse=-1.8)
             self._spawn_particles("star", 4)
-            play_sfx_async("wink")
+            if changed:
+                self._maybe_play_pc_sfx("wink")
         elif emotion == "SURPRISED":
             self.sp_tilt.set(0.0, impulse=1.2)
-            play_sfx_async("surprised")
+            if changed:
+                self._maybe_play_pc_sfx("surprised")
         elif emotion == "SAD":
             self._spawn_particles("tear", 3)
-            play_sfx_async("sad")
+            if changed:
+                self._maybe_play_pc_sfx("sad")
         elif emotion == "ANGRY":
             self.sp_tilt.set(0.0, impulse=2.0)
-            play_sfx_async("angry")
+            if changed:
+                self._maybe_play_pc_sfx("angry")
         elif emotion == "SLEEPY":
             self._spawn_particles("zzz", 3)
         elif emotion == "FEAR":
             self._spawn_particles("sweat", 4)
-            play_sfx_async("fear")
+            if changed:
+                self._maybe_play_pc_sfx("fear")
         elif emotion == "DISGUST":
             self._spawn_particles("nausea", 4)
-            play_sfx_async("disgust")
+            if changed:
+                self._maybe_play_pc_sfx("disgust")
         elif emotion == "CONTEMPT":
-            play_sfx_async("contempt")
+            if changed:
+                self._maybe_play_pc_sfx("contempt")
         elif emotion == "SHAME":
             self._spawn_particles("sweat", 2)
-            play_sfx_async("shame")
+            if changed:
+                self._maybe_play_pc_sfx("shame")
         elif emotion == "DESPAIR":
             self._spawn_particles("tear", 6)
-            play_sfx_async("despair")
+            if changed:
+                self._maybe_play_pc_sfx("despair")
         elif emotion == "MALICE":
             self._spawn_particles("spark", 6)
-            play_sfx_async("malice")
+            if changed:
+                self._maybe_play_pc_sfx("malice")
+
+    def _maybe_play_pc_sfx(self, sound_name: str):
+        import os
+        out_mode = str(os.getenv("CIBORGUE_AUDIO_OUTPUT", "device") or "device").strip().lower()
+        if out_mode != "pc" and self.telemetry.get("sfx_physical", True):
+            return
+        if self.telemetry.get("sfx_mute", False):
+            return
+        volume = self.telemetry.get("sfx_vol", 75)
+        if isinstance(volume, (int, float)) and volume > 0:
+            play_sfx_async(sound_name, min(100.0, float(volume)) / 100.0)
 
     def set_audio_lipsync(self, amp: float, zcr: float):
         self.audio_amp = amp

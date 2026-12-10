@@ -113,7 +113,13 @@ public:
     }
 
     String toolMudarExpressao(const String& emocaoStr, float gain = 1.0f) {
-        setRobotEmotion(stringToEmotion(emocaoStr));
+        FaceEmotion parsed = stringToEmotion(emocaoStr);
+        setRobotEmotion(parsed);
+        if (parsed != EMO_NEUTRAL) {
+            personality.holdEmotionFromVoice(20000UL);
+        } else {
+            personality.clearExplicitEmotion();
+        }
 
         switch (currentEmotion) {
             case EMO_HAPPY:     sfx.play(SFX_HAPPY, gain); break;
@@ -166,8 +172,14 @@ public:
         return String(buffer);
     }
 
-    String toolDefinirTimer(int segundos, const String& lembrete) {
-        if (segundos <= 0) segundos = 5;
+    String toolDefinirTimer(int segundos, const String& lembrete, const String& acao = "iniciar") {
+        String act = acao;
+        act.trim();
+        act.toLowerCase();
+        if (act == "cancelar" || act == "parar" || act == "stop" || segundos <= 0) {
+            cancelActiveTimer();
+            return "Timer cancelado com sucesso.";
+        }
         if (segundos > 86400) segundos = 86400;
         activeTimer.active = true;
         activeTimer.durationSec = segundos;
@@ -577,7 +589,8 @@ public:
         } else if (fnName == "definir_timer") {
             int seg = args["segundos"] | 10;
             String lemb = args["lembrete"] | "Tempo finalizado!";
-            return toolDefinirTimer(seg, lemb);
+            String acao = args["acao"] | "iniciar";
+            return toolDefinirTimer(seg, lemb, acao);
         } else if (fnName == "status_hardware") {
             return toolStatusHardware();
         } else if (fnName == "obter_clima") {
@@ -634,6 +647,9 @@ public:
             String alvo = args["alvo"] | "*";
             String msg = args["mensagem"] | "";
             return toolRedeCiborgues(acao, alvo, msg);
+        } else if (fnName == "abrir_portal_wifi") {
+            String acao = args["acao"] | "abrir";
+            return toolAbrirPortalWifi(acao);
         }
         return "Ferramenta desconhecida: " + fnName;
     }
@@ -690,12 +706,14 @@ public:
         {
             JsonObject fn = decls.add<JsonObject>();
             fn["name"] = "definir_timer";
-            fn["description"] = "Agenda um timer ou despertador em segundos no ESP32 para avisar o usuário.";
+            fn["description"] = "Agenda ou cancela um timer em segundos no ESP32 para avisar o usuário.";
             JsonObject params = fn["parameters"].to<JsonObject>();
             params["type"] = "OBJECT";
             JsonObject props = params["properties"].to<JsonObject>();
+            props["acao"]["type"] = "STRING";
+            props["acao"]["description"] = "Use 'iniciar' para agendar ou 'cancelar' para cancelar o timer ativo.";
             props["segundos"]["type"] = "INTEGER";
-            props["segundos"]["description"] = "Tempo em segundos (ex: 60 para 1 minuto, 300 para 5 minutos).";
+            props["segundos"]["description"] = "Tempo em segundos (ex: 60 para 1 minuto, 300 para 5 minutos, ou 0 para cancelar).";
             props["lembrete"]["type"] = "STRING";
             props["lembrete"]["description"] = "Motivo do lembrete ou alarme.";
             JsonArray req = params["required"].to<JsonArray>();
@@ -735,11 +753,11 @@ public:
             params["type"] = "OBJECT";
             JsonObject props = params["properties"].to<JsonObject>();
             props["acao"]["type"] = "STRING";
-            props["acao"]["description"] = "Use propor para oferecer o fato ao usuario.";
+            props["acao"]["description"] = "Use 'propor' para oferecer novo fato, 'confirmar' ou 'cancelar' para responder proposta pendente, ou 'limpar' para apagar memorias.";
             props["fato"]["type"] = "STRING";
             props["fato"]["description"] = "O fato ou nota a ser guardado (ex: 'Prova de Redes na sexta-feira').";
             JsonArray req = params["required"].to<JsonArray>();
-            req.add("fato");
+            req.add("acao");
         }
 
         // 8. gerenciar_tarefas
@@ -916,6 +934,20 @@ public:
             props["alvo"]["description"] = "ID do colega alvo ou '*' para todos.";
             props["mensagem"]["type"] = "STRING";
             props["mensagem"]["description"] = "Texto do recado, tema do dialogo ou emocao (HAPPY, SURPRISED, LOVE, ANGRY).";
+            JsonArray req = params["required"].to<JsonArray>();
+            req.add("acao");
+        }
+
+        // 19. abrir_portal_wifi
+        {
+            JsonObject fn = decls.add<JsonObject>();
+            fn["name"] = "abrir_portal_wifi";
+            fn["description"] = "Abre ou fecha o Portal Cativo Wi-Fi (Ciborgue-Setup) no ESP32.";
+            JsonObject params = fn["parameters"].to<JsonObject>();
+            params["type"] = "OBJECT";
+            JsonObject props = params["properties"].to<JsonObject>();
+            props["acao"]["type"] = "STRING";
+            props["acao"]["description"] = "Use 'abrir' ou 'fechar'.";
             JsonArray req = params["required"].to<JsonArray>();
             req.add("acao");
         }

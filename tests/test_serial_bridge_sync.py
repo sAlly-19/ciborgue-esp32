@@ -93,3 +93,19 @@ def test_tasks_card_buttons_emit_cmd_tasks_card():
             mock_send.assert_called_with("CMD:TASKS_CARD")
     finally:
         win.close()
+
+
+def test_workbench_skips_duplicate_pc_tts_when_physical_audio_enabled():
+    _get_app()
+    win = CiborgueWorkbenchWindow(auto_start_services=False, theme_name="dark")
+    try:
+        with patch.object(win.tts_manager, "enqueue") as mock_tts:
+            win.face_canvas.telemetry["sfx_physical"] = True
+            win.on_say_requested("Fala nativa no ESP32")
+            mock_tts.assert_not_called()
+
+            win.face_canvas.telemetry["sfx_physical"] = False
+            win.on_say_requested("Fala na bancada PC")
+            mock_tts.assert_called_once_with("Fala na bancada PC")
+    finally:
+        win.close()

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <WiFi.h>
+#include <esp_bt.h>
 #include <BLEDevice.h>
 #include <BLESecurity.h>
 #include "nvs_config.h"
@@ -30,6 +31,7 @@ class BleSettings final : private BLECharacteristicCallbacks,
     std::atomic<bool> acceptWrites{false};
     std::atomic<bool> portalSuspended{false};
     std::atomic<uint32_t> cached{0};
+    bool btMemReleased = false;
     uint32_t pin = 0;
 
     void refresh() {
@@ -74,8 +76,22 @@ public:
     BleSettings(NvsConfigManager& config, PowerManager& powerManager)
         : nvs(config), power(powerManager) {}
 
+    void releaseBtMemoryIfDisabled() {
+        if (nvs.isBleEnabled() || server || btMemReleased) return;
+        esp_err_t rc = esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+        if (rc == ESP_OK) {
+            btMemReleased = true;
+            Serial.println("EVT:LOG=BLE desativado no boot: memoria Bluetooth liberada para audio/TLS.");
+        }
+        WiFi.setSleep(WIFI_PS_NONE);
+    }
+
     void begin() {
         if (!nvs.isBleEnabled() || portalSuspended.load() || server) return;
+        if (btMemReleased) {
+            Serial.println("EVT:LOG=BLE salvo na NVS; reinicie o Ciborgue para iniciar o Bluetooth.");
+            return;
+        }
         if (!pending) pending = xQueueCreate(1, sizeof(Packet));
         if (!pending) {
             Serial.println("ERR:BLE_QUEUE");
@@ -144,6 +160,10 @@ public:
         const bool suspended = portalSuspended.load();
         acceptWrites.store(enabled && !suspended);
         if (enabled) {
+            if (btMemReleased) {
+                Serial.println("EVT:LOG=BLE salvo na NVS; reinicie o Ciborgue para iniciar o Bluetooth.");
+                return;
+            }
             if (suspended) return;
             if (!server) begin();
             else if (!alreadyEnabled && !isConnected()) BLEDevice::startAdvertising();

@@ -157,6 +157,14 @@ class AudioTtsManager:
         return self._synthesize_edge_neural_wav(clause, female=is_female_gemini)
 
     def _play_wav_stream(self, wav_bytes: bytes, full_text: str, is_first_clause: bool):
+        if len(wav_bytes) >= 4 and wav_bytes[:4] != b"RIFF":
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as ww:
+                ww.setnchannels(1)
+                ww.setsampwidth(2)
+                ww.setframerate(24000)
+                ww.writeframes(wav_bytes)
+            wav_bytes = buf.getvalue()
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             sr_rate = wf.getframerate()
             channels = wf.getnchannels()

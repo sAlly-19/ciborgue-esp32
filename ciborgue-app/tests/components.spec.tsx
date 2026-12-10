@@ -121,6 +121,10 @@ type MockRobotStatus = {
   revision: number;
   capabilities: { emotions: string[] | null; cameraUpsert?: boolean; mesh?: boolean };
   sfxPhysical?: boolean | null;
+  micVad?: boolean | null;
+  micRms?: number;
+  micListening?: boolean;
+  ttsVoice?: string;
   bleEnabled?: boolean | null;
   meshPeers?: number;
   camActive?: boolean;
@@ -479,5 +483,15 @@ test('Paridades: Tarefas no visor, fase do Pomodoro e aviso de áudio físico', 
 
   await act(async () => { component!.update(<FeedbackProvider><AudioControls /></FeedbackProvider>); });
   expect(collectText(component!.toJSON())).toContain('ENABLE_PHYSICAL_AUDIO = 0');
+
+  robotStatus = { ...robotStatus, sfxPhysical: true, micVad: true, micRms: 285, ttsVoice: 'Puck' };
+  await act(async () => { component!.update(<FeedbackProvider><AudioControls /></FeedbackProvider>); });
+  const physText = collectText(component!.toJSON());
+  expect(physText).toContain('285 RMS');
+  expect(physText).toContain('Ouvir agora (INMP441)');
+  expect(/\p{Extended_Pictographic}/u.test(physText)).toBe(false);
+  const listenBtn = component!.root.findAllByType(Action).find(a => a.props.title === 'Ouvir agora (INMP441)')!;
+  await act(async () => { listenBtn.props.onPress(); });
+  expect(sendCommand).toHaveBeenCalledWith('listen', {});
 });
 

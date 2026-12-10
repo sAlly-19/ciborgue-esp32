@@ -23,7 +23,7 @@ O [app Android](ciborgue-app/README.md) controla o robô por Wi-Fi e oferece aju
 
 ## Começar no Windows
 
-Você precisa de Python 3, um ESP32-S3 DevKitC-1 N16R8 e um cabo USB de dados para usar o hardware físico. O projeto configura a **COM4** para gravação e monitoramento. Se a sua placa usar outra porta, ajuste `platformio.ini`.
+Você precisa de Python 3, um ESP32-S3 DevKitC-1 N16R8 e um cabo USB de dados para usar o hardware físico. A porta serial do ESP32-S3 é detectada automaticamente na gravação e no monitoramento. Se houver mais de uma porta USB, force a correta com `--upload-port COMx`.
 
 1. Clone o repositório e instale as dependências.
 

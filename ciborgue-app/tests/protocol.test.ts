@@ -197,4 +197,23 @@ test('propaga mensagens JSON de erro e valida novos comandos CMD', async () => {
   assert.equal(knownCommand('CMD:CAM_PATROL=1|15'), true);
   assert.equal(knownCommand('CMD:BLE=1'), true);
   assert.equal(knownCommand('CMD:IDENTITY=Robo|Sala'), true);
+  assert.equal(knownCommand('CMD:LISTEN'), true);
+  assert.equal(knownCommand('CMD:AUDIO_TEST'), true);
+  assert.equal(knownCommand('CMD:MIC_TEST'), true);
+  assert.equal(knownCommand('CMD:MIC_VAD=1'), true);
+  assert.equal(knownCommand('CMD:MIC_THRESH=700'), true);
+  assert.equal(knownCommand('CMD:TTS_VOICE=Kore'), true);
+  assert.equal(knownCommand('CMD:SPEAK=Ola'), true);
+
+  const audioStatus = status({
+    ok: true, state: 'IDLE', api_revision: 3,
+    capabilities: { physical_audio: true, voice_listen: true },
+    sfx_physical: true, mic_vad: true, mic_rms: 312, mic_listening: true, tts_voice: 'Kore', tts_speaking: false,
+  });
+  assert.equal(audioStatus.capabilities.physicalAudio, true);
+  assert.equal(audioStatus.capabilities.voiceListen, true);
+  assert.equal(audioStatus.micVad, true);
+  assert.equal(audioStatus.micRms, 312);
+  assert.equal(audioStatus.micListening, true);
+  assert.equal(audioStatus.ttsVoice, 'Kore');
 });

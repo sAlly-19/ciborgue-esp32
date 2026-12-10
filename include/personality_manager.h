@@ -47,6 +47,8 @@ private:
     uint32_t reactionIdleAt = 0;
     bool reactionActive = false;
     bool reactionWaiting = false;
+    unsigned long voiceEmotionHoldUntilMs = 0;
+    bool manualEmotionPinned = false;
 
     int localPeriod() const {
         const time_t now = time(nullptr);
@@ -56,29 +58,12 @@ private:
     }
 
     void scheduleChirp(uint32_t now) {
-        static constexpr uint32_t intervals[] = {240000, 480000, 720000};
         selectedPeriod = localPeriod();
         selectedArm = 1;
-        if (selectedPeriod >= 0) {
-            const auto& slot = periods[selectedPeriod];
-            if (esp_random() % 10 == 0) {
-                selectedArm = (esp_random() & 1) ? 0 : 2;
-            } else {
-                // Small prior favors the default. Activity permits shorter
-                // intervals to win when their observed response rate is higher.
-                const float activity = min(20, (int)slot.pets + (int)slot.chats) / 20.0f;
-                auto score = [&](int i) {
-                    const auto& arm = slot.arms[i];
-                    const float prior = i == 1 ? 1.0f : 0.7f;
-                    const float penalty = i == 0 ? 0.12f * (1.0f - activity) : 0.0f;
-                    return (arm.replies + prior) / (arm.trials + 3.0f) - penalty;
-                };
-                for (uint8_t i : {uint8_t(0), uint8_t(2)}) {
-                    if (score(i) > score(selectedArm)) selectedArm = i;
-                }
-            }
-        }
-        chirpDue = now + intervals[selectedArm];
+        const uint32_t span = (SFX_IDLE_MAX_MS > SFX_IDLE_MIN_MS)
+                                  ? (SFX_IDLE_MAX_MS - SFX_IDLE_MIN_MS)
+                                  : 120000UL;
+        chirpDue = now + SFX_IDLE_MIN_MS + (esp_random() % (span + 1UL));
     }
 
     void finishReward(bool replied) {
@@ -273,8 +258,44 @@ public:
         Serial.printf("EVT:WIDGET=%s\n", out.c_str());
     }
 
+    void holdEmotionFromVoice(unsigned long durationMs = 20000UL) {
+        manualEmotionPinned = false;
+        voiceEmotionHoldUntilMs = millis() + durationMs;
+        reactionActive = true;
+        reactionWaiting = false;
+        reactionIdleAt = millis();
+    }
+
+    void pinManualEmotion(FaceEmotion emo) {
+        manualEmotionPinned = (emo != EMO_NEUTRAL);
+        voiceEmotionHoldUntilMs = 0;
+        reactionActive = false;
+        reactionWaiting = false;
+    }
+
+    void clearExplicitEmotion() {
+        manualEmotionPinned = false;
+        voiceEmotionHoldUntilMs = 0;
+    }
+
+    bool hasActiveExplicitEmotion() const {
+        if (manualEmotionPinned) return true;
+        return voiceEmotionHoldUntilMs != 0 && (long)(voiceEmotionHoldUntilMs - millis()) > 0;
+    }
+
     void trackReaction(FaceEmotion emotion, bool awake) {
-        reactionActive = awake && emotion != EMO_NEUTRAL && currentState != STATE_ALERT;
+        if (emotion == EMO_NEUTRAL) {
+            manualEmotionPinned = false;
+            voiceEmotionHoldUntilMs = 0;
+            reactionActive = false;
+            reactionWaiting = false;
+            return;
+        }
+        if (manualEmotionPinned) {
+            reactionActive = false;
+            return;
+        }
+        reactionActive = awake && currentState != STATE_ALERT;
         reactionWaiting = reactionActive;
         reactionIdleAt = millis();
     }
@@ -304,28 +325,47 @@ public:
         if (dirty || learningDirty) saveToNvs();
 
         const bool awake = powerStage == PWR_AWAKE;
-        if (!awake) {
+        if (powerStage == PWR_LIGHT_SLEEP) {
             reactionActive = false;
+            manualEmotionPinned = false;
+            voiceEmotionHoldUntilMs = 0;
             rewardPeriod = -1;
             return;
         }
-        if (reactionActive) {
-            if (currentState != STATE_IDLE) {
-                reactionWaiting = true;
-            } else {
-                if (reactionWaiting) {
-                    reactionWaiting = false;
-                    reactionIdleAt = now;
-                }
-                if (!blocked && now - reactionIdleAt >= PET_REACTION_HOLD_MS) {
+        if (awake) {
+            if (voiceEmotionHoldUntilMs != 0) {
+                if ((long)(now - voiceEmotionHoldUntilMs) >= 0) {
+                    voiceEmotionHoldUntilMs = 0;
                     reactionActive = false;
-                    if (currentEmotion != EMO_NEUTRAL) {
+                    if (!manualEmotionPinned && currentState == STATE_IDLE && currentEmotion != EMO_NEUTRAL) {
                         currentEmotion = EMO_NEUTRAL;
                         display.setEmotion(EMO_NEUTRAL);
-                        Serial.println("EVT:EMOTION=NEUTRAL");
+                        serialWriteLine("EVT:EMOTION=NEUTRAL");
+                    }
+                }
+            } else if (reactionActive && !manualEmotionPinned) {
+                if (currentState != STATE_IDLE) {
+                    reactionWaiting = true;
+                } else {
+                    if (reactionWaiting) {
+                        reactionWaiting = false;
+                        reactionIdleAt = now;
+                    }
+                    if (!blocked && now - reactionIdleAt >= PET_REACTION_HOLD_MS) {
+                        reactionActive = false;
+                        if (currentEmotion != EMO_NEUTRAL) {
+                            currentEmotion = EMO_NEUTRAL;
+                            display.setEmotion(EMO_NEUTRAL);
+                            serialWriteLine("EVT:EMOTION=NEUTRAL");
+                        }
                     }
                 }
             }
+        } else {
+            // Modo Eco: limpa fixacao manual de face mas mantem chirps baixinhos ativos
+            manualEmotionPinned = false;
+            voiceEmotionHoldUntilMs = 0;
+            reactionActive = false;
         }
 
         if (blocked || currentState == STATE_ALERT || !sfx.idleChirpEnabled()) {
@@ -338,14 +378,8 @@ public:
         }
         if (currentState != STATE_IDLE || sfx.isBusy() ||
             now - lastInteractionMs < 20000 || int32_t(now - chirpDue) < 0) return;
-        if (chirpCount == 3 && now - chirpTimes[0] < 3600000) return;
-        if (!sfx.play(SFX_IDLE_CHIRP, 0.55f)) return;
-        if (chirpCount == 3) {
-            chirpTimes[0] = chirpTimes[1];
-            chirpTimes[1] = chirpTimes[2];
-            chirpCount = 2;
-        }
-        chirpTimes[chirpCount++] = now;
+        const float chirpGain = (powerStage == PWR_ECO_SLEEPY) ? 0.22f : 0.55f;
+        if (!sfx.play(SFX_IDLE_CHIRP, chirpGain)) return;
         rewardPeriod = localPeriod();
         if (rewardPeriod != selectedPeriod) rewardPeriod = -1;
         rewardArm = selectedArm;

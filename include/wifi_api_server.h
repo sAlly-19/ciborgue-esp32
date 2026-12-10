@@ -24,6 +24,8 @@
 #include "alarm_manager.h"
 #include "camera_manager.h"
 #include "mesh_manager.h"
+#include "voice_manager.h"
+#include "ai_job_queue.h"
 
 extern void processSerialCommand(String cmd);
 extern void setRobotState(RobotState newState);
@@ -31,6 +33,7 @@ extern void setRobotEmotion(FaceEmotion newEmotion);
 extern void sendTelemetryPacket();
 extern void setDeskClockMode(bool active);
 extern void cancelActiveTimer();
+extern void speakOutLoud(const String& text);
 
 /**
  * Subclasse de WebServer com timeout curto (300 ms) para sockets ociosos e diagnóstico de TLS/parse.
@@ -121,6 +124,8 @@ private:
     AlarmManager& alarms;
     CameraManager& cameras;
     MeshManager& mesh;
+    VoiceManager& voice;
+    AiJobQueue& aiQueue;
     volatile RobotState& currentState;
     FaceEmotion& currentEmotion;
     RobotTimer& activeTimer;
@@ -128,10 +133,75 @@ private:
     bool httpStarted = false;
     bool staServicesStarted = false;
 
+    struct RateLimitSlot {
+        uint32_t ip = 0;
+        unsigned long windowStartMs = 0;
+        uint16_t count = 0;
+    };
+    RateLimitSlot rateSlots[8];
+
     void addCorsHeaders() {
         server.sendHeader("Access-Control-Allow-Origin", "*");
         server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         server.sendHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
+
+    bool checkRateLimit() {
+        uint32_t ip = (uint32_t)server.client().remoteIP();
+        unsigned long now = millis();
+        int matchIdx = -1;
+        int freeIdx = 0;
+        unsigned long oldestMs = now;
+        for (int i = 0; i < 8; ++i) {
+            if (rateSlots[i].ip == ip && ip != 0) {
+                matchIdx = i;
+                break;
+            }
+            if (rateSlots[i].ip == 0) {
+                freeIdx = i;
+                oldestMs = 0;
+            } else if (oldestMs > 0 && rateSlots[i].windowStartMs < oldestMs) {
+                oldestMs = rateSlots[i].windowStartMs;
+                freeIdx = i;
+            }
+        }
+        int idx = (matchIdx >= 0) ? matchIdx : freeIdx;
+        if (rateSlots[idx].ip != ip || (now - rateSlots[idx].windowStartMs) >= 1000UL) {
+            rateSlots[idx].ip = ip;
+            rateSlots[idx].windowStartMs = now;
+            rateSlots[idx].count = 1;
+            return true;
+        }
+        if (rateSlots[idx].count >= HTTP_RATE_LIMIT_RPS) {
+            return false;
+        }
+        rateSlots[idx].count++;
+        return true;
+    }
+
+    bool guardApiRequest() {
+        if (!nvs.validateBearerToken(server.header("Authorization"))) {
+            server.send(401, "application/json", "{\"ok\":false,\"error\":\"Nao autorizado\"}");
+            return false;
+        }
+        if (!checkRateLimit()) {
+            server.send(429, "application/json", "{\"ok\":false,\"error\":\"Rate limit excedido\"}");
+            return false;
+        }
+        if (server.arg("plain").length() > HTTP_MAX_BODY_BYTES) {
+            server.send(413, "application/json", "{\"ok\":false,\"error\":\"Payload muito grande\"}");
+            return false;
+        }
+        return true;
+    }
+
+    template <typename Fn>
+    void onApi(const char* uri, HTTPMethod method, Fn fn) {
+        server.on(uri, method, [this, fn]() {
+            addCorsHeaders();
+            if (!guardApiRequest()) return;
+            fn();
+        });
     }
 
     String buildStatusJson() {
@@ -145,6 +215,8 @@ private:
         capabilities["cameras"] = true;
         capabilities["camera_upsert"] = true;
         capabilities["mesh"] = true;
+        capabilities["physical_audio"] = ENABLE_PHYSICAL_AUDIO != 0;
+        capabilities["voice_listen"] = ENABLE_PHYSICAL_AUDIO != 0;
         if (display.isPhysicalDisplayReady()) writeDisplayState(doc["display"].to<JsonObject>());
         JsonArray emotions = capabilities["emotions"].to<JsonArray>();
         for (int i = EMO_NEUTRAL; i < EMO_COUNT; ++i) {
@@ -198,6 +270,12 @@ private:
         doc["sfx_mute"]      = nvs.isSfxMuted();
         doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
         doc["sfx_idle"]      = nvs.isSfxIdleEnabled();
+        doc["mic_vad"]       = nvs.isMicVadEnabled();
+        doc["wake_thresh"]   = nvs.getWakeThresholdPct();
+        doc["mic_rms"]       = voice.getLastMicRms();
+        doc["mic_listening"] = voice.isListening();
+        doc["tts_voice"]     = nvs.getTtsVoice();
+        doc["tts_speaking"]  = voice.isSpeaking();
         doc["fast_path"]     = nvs.isFastPathEnabled();
         doc["tft_brightness"] = nvs.getTftBrightness();
         doc["ble_enabled"]   = nvs.isBleEnabled();
@@ -271,26 +349,26 @@ private:
             server.send(404, "application/json", "{\"ok\":false,\"error\":\"Endpoint nao encontrado\"}");
         });
 
-        server.on("/api/status", HTTP_GET, [this]() {
+        onApi("/api/status", HTTP_GET, [this]() {
             addCorsHeaders();
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/display", HTTP_GET, [this]() {
+        onApi("/api/display", HTTP_GET, [this]() {
             addCorsHeaders();
             sendDisplayState();
         });
 
-        server.on("/api/display", HTTP_POST, [this]() {
+        onApi("/api/display", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             const auto invalidJson = deserializeJson(req, server.arg("plain"));
             JsonVariantConst rotation = req["rotation"];
             JsonVariantConst brightness = req["brightness"];
             JsonVariantConst inverted = req["inverted"];
-            const bool hasRotation = req.as<JsonObject>().containsKey("rotation");
-            const bool hasBrightness = req.as<JsonObject>().containsKey("brightness");
-            const bool hasInverted = req.as<JsonObject>().containsKey("inverted");
+            const bool hasRotation = !rotation.isNull();
+            const bool hasBrightness = !brightness.isNull();
+            const bool hasInverted = !inverted.isNull();
             if (invalidJson || (!hasRotation && !hasBrightness && !hasInverted) ||
                 (hasRotation && (!rotation.is<int>() || rotation.as<int>() < 0 || rotation.as<int>() > 3)) ||
                 (hasBrightness && !brightness.is<uint8_t>()) ||
@@ -307,8 +385,7 @@ private:
             sendDisplayState();
         });
 
-        server.on("/api/chat", HTTP_POST, [this]() {
-            addCorsHeaders();
+        onApi("/api/chat", HTTP_POST, [this]() {
             power.registerActivity();
             JsonDocument req;
             if (deserializeJson(req, server.arg("plain"))) {
@@ -321,36 +398,40 @@ private:
                 server.send(400, "application/json", "{\"ok\":false,\"error\":\"Campo 'message' vazio\"}");
                 return;
             }
+            if (message.length() > SERIAL_MAX_CMD_LEN) {
+                server.send(413, "application/json", "{\"ok\":false,\"error\":\"Mensagem muito longa\"}");
+                return;
+            }
 
-            Serial.printf("EVT:LOG=[Android Wi-Fi] Pergunta: %s\n", message.c_str());
-            setRobotState(STATE_THINK);
-            display.setSubtitle("Pensando...");
-
-            String reply = brain.ask(message);
-            reply.replace("\n", " ");
-            reply.trim();
-
-            setRobotState(STATE_IDLE);
-            display.setSubtitle(reply);
-            Serial.printf("EVT:SAY=%s\n", reply.c_str());
-            sendTelemetryPacket();
+            serialPrintf("EVT:LOG=[HTTP API] Pergunta enfileirada: %s\n", message.c_str());
+            uint32_t jobId = aiQueue.enqueue(message, "http");
+            if (jobId == 0) {
+                server.send(503, "application/json", "{\"ok\":false,\"error\":\"Fila de IA ocupada\"}");
+                return;
+            }
 
             JsonDocument res;
-            res["ok"]      = true;
-            res["reply"]   = reply;
-            memory.appendConversationProposal(res, reply);
-            res["state"]   = stateToString(currentState);
-            res["emotion"] = emotionToString(currentEmotion);
-            res["led_r"]   = led.getR();
-            res["led_g"]   = led.getG();
-            res["led_b"]   = led.getB();
-
+            res["ok"] = true;
+            res["job_id"] = String(jobId);
+            res["status"] = "pending";
             String out;
             serializeJson(res, out);
+            server.send(202, "application/json", out);
+        });
+
+        onApi("/api/chat/result", HTTP_GET, [this]() {
+            String idStr = server.arg("id");
+            idStr.trim();
+            uint32_t jobId = (uint32_t)strtoul(idStr.c_str(), nullptr, 10);
+            String out;
+            if (jobId == 0 || !aiQueue.buildResultJson(jobId, out)) {
+                server.send(404, "application/json", "{\"ok\":false,\"error\":\"Job nao encontrado\"}");
+                return;
+            }
             server.send(200, "application/json", out);
         });
 
-        server.on("/api/memory_proposal", HTTP_POST, [this]() {
+        onApi("/api/memory_proposal", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             const auto invalidJson = deserializeJson(req, server.arg("plain"));
@@ -371,18 +452,20 @@ private:
             server.send(200, "application/json", out);
         });
 
-        server.on("/api/emotion", HTTP_POST, [this]() {
+        onApi("/api/emotion", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
             String emo = req["emotion"] | req["emocao"] | "NEUTRAL";
-            setRobotEmotion(stringToEmotion(emo));
+            FaceEmotion parsed = stringToEmotion(emo);
+            personality.pinManualEmotion(parsed);
+            setRobotEmotion(parsed);
             sendTelemetryPacket();
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/state", HTTP_POST, [this]() {
+        onApi("/api/state", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -394,7 +477,7 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/led", HTTP_POST, [this]() {
+        onApi("/api/led", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -421,13 +504,15 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/timer", HTTP_POST, [this]() {
+        onApi("/api/timer", HTTP_POST, [this]() {
             addCorsHeaders();
+            power.registerActivity();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
             int seconds = req["seconds"] | req["segundos"] | 60;
             String label = req["label"] | req["lembrete"] | "Alarme do App Android!";
-            String msg = tools.toolDefinirTimer(seconds, label);
+            String action = req["action"] | req["acao"] | "iniciar";
+            String msg = tools.toolDefinirTimer(seconds, label, action);
             sendTelemetryPacket();
 
             JsonDocument res;
@@ -441,12 +526,12 @@ private:
         });
 
         // Endpoint de Tarefas NVS (/api/tasks)
-        server.on("/api/tasks", HTTP_GET, [this]() {
+        onApi("/api/tasks", HTTP_GET, [this]() {
             addCorsHeaders();
             server.send(200, "application/json", memory.getTasksJson());
         });
 
-        server.on("/api/tasks", HTTP_POST, [this]() {
+        onApi("/api/tasks", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
@@ -458,12 +543,12 @@ private:
         });
 
         // Endpoint de Memórias de Longo Prazo NVS (/api/memories)
-        server.on("/api/memories", HTTP_GET, [this]() {
+        onApi("/api/memories", HTTP_GET, [this]() {
             addCorsHeaders();
             server.send(200, "application/json", memory.getMemoriesJson());
         });
 
-        server.on("/api/memories", HTTP_POST, [this]() {
+        onApi("/api/memories", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
@@ -478,8 +563,9 @@ private:
         });
 
         // Endpoint de Pomodoro (/api/pomodoro)
-        server.on("/api/pomodoro", HTTP_POST, [this]() {
+        onApi("/api/pomodoro", HTTP_POST, [this]() {
             addCorsHeaders();
+            power.registerActivity();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
             String action = req["action"] | "iniciar";
@@ -496,13 +582,13 @@ private:
         });
 
         // Endpoint de Carinho (/api/pet)
-        server.on("/api/pet", HTTP_POST, [this]() {
+        onApi("/api/pet", HTTP_POST, [this]() {
             addCorsHeaders();
             touchSensor.triggerPetReaction(true);
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/config", HTTP_POST, [this]() {
+        onApi("/api/config", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
@@ -537,6 +623,9 @@ private:
             if (req["fast_path"].is<bool>()) {
                 nvs.saveFastPathEnabled(req["fast_path"].as<bool>());
             }
+            if (req["wake_thresh"].is<int>()) {
+                nvs.saveWakeThresholdPct(req["wake_thresh"].as<int>());
+            }
             if (req["tft_brightness"].is<uint8_t>()) {
                 power.setDisplayBrightness(req["tft_brightness"].as<uint8_t>());
             }
@@ -560,7 +649,7 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/audio", HTTP_POST, [this]() {
+        onApi("/api/audio", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -574,14 +663,40 @@ private:
             if (req["idle_chirps"].is<bool>()) {
                 nvs.saveSfxIdleEnabled(req["idle_chirps"].as<bool>());
             }
+            if (req["wake_thresh"].is<int>()) {
+                nvs.saveWakeThresholdPct(req["wake_thresh"].as<int>());
+            }
+            if (req["mic_vad"].is<bool>()) {
+                nvs.saveMicVadEnabled(req["mic_vad"].as<bool>());
+            }
+            if (req["mic_threshold"].is<int>()) {
+                nvs.saveMicVadThreshold(req["mic_threshold"].as<int>());
+            }
+            if (req["tts_voice"].is<const char*>()) {
+                nvs.saveTtsVoice(req["tts_voice"].as<String>());
+            }
             if (req["play"].is<const char*>()) {
                 sfx.play(stringToSfxKind(req["play"].as<String>()));
+            }
+            if (req["test_speaker"] | false) {
+                voice.runSpeakerDiagnostic();
+            }
+            if (req["test_mic"] | false) {
+                voice.runMicDiagnostic();
             }
             sendTelemetryPacket();
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/sleep", HTTP_POST, [this]() {
+        onApi("/api/listen", HTTP_POST, [this]() {
+            addCorsHeaders();
+            power.registerActivity();
+            voice.triggerListenNow();
+            sendTelemetryPacket();
+            server.send(200, "application/json", buildStatusJson());
+        });
+
+        onApi("/api/sleep", HTTP_POST, [this]() {
             addCorsHeaders();
             JsonDocument req;
             deserializeJson(req, server.arg("plain"));
@@ -601,7 +716,7 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/portal", HTTP_POST, [this]() {
+        onApi("/api/portal", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -616,12 +731,12 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/alarms", HTTP_GET, [this]() {
+        onApi("/api/alarms", HTTP_GET, [this]() {
             addCorsHeaders();
             server.send(200, "application/json", alarms.getAlarmsJson());
         });
 
-        server.on("/api/alarms", HTTP_POST, [this]() {
+        onApi("/api/alarms", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -659,7 +774,7 @@ private:
             server.send(200, "application/json", out);
         });
 
-        server.on("/api/personality", HTTP_GET, [this]() {
+        onApi("/api/personality", HTTP_GET, [this]() {
             addCorsHeaders();
             if (server.hasArg("card") && server.arg("card") == "1") {
                 personality.showMoodCard();
@@ -667,14 +782,14 @@ private:
             server.send(200, "application/json", personality.getStateJson());
         });
 
-        server.on("/api/personality", HTTP_POST, [this]() {
+        onApi("/api/personality", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             personality.showMoodCard();
             server.send(200, "application/json", personality.getStateJson());
         });
 
-        server.on("/api/desk_clock", HTTP_POST, [this]() {
+        onApi("/api/desk_clock", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -684,7 +799,7 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/command", HTTP_POST, [this]() {
+        onApi("/api/command", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -697,14 +812,14 @@ private:
             server.send(200, "application/json", buildStatusJson());
         });
 
-        server.on("/api/clear_history", HTTP_POST, [this]() {
+        onApi("/api/clear_history", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             brain.clearHistory();
             server.send(200, "application/json", "{\"ok\":true,\"message\":\"Historico limpo\"}");
         });
 
-        server.on("/api/mesh", HTTP_GET, [this]() {
+        onApi("/api/mesh", HTTP_GET, [this]() {
             addCorsHeaders();
             JsonDocument res;
             res["ok"] = true;
@@ -717,7 +832,7 @@ private:
             server.send(200, "application/json", out);
         });
 
-        server.on("/api/mesh", HTTP_POST, [this]() {
+        onApi("/api/mesh", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -736,12 +851,12 @@ private:
             server.send(200, "application/json", out);
         });
 
-        server.on("/api/cameras", HTTP_GET, [this]() {
+        onApi("/api/cameras", HTTP_GET, [this]() {
             addCorsHeaders();
             server.send(200, "application/json", cameras.getStatusJson());
         });
 
-        server.on("/api/cameras", HTTP_POST, [this]() {
+        onApi("/api/cameras", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -802,7 +917,7 @@ private:
             server.send(200, "application/json", cameras.getStatusJson());
         });
 
-        server.on("/api/cameras/event", HTTP_POST, [this]() {
+        onApi("/api/cameras/event", HTTP_POST, [this]() {
             addCorsHeaders();
             power.registerActivity();
             JsonDocument req;
@@ -825,16 +940,16 @@ public:
                   PomodoroManager& pomo, TouchHeadSensor& touch, ToolsController& t,
                   GeminiBrain& b, SfxSynth& s, CaptivePortalManager& cp, PowerManager& pw,
                   PersonalityManager& pm, AlarmManager& am, CameraManager& cam, MeshManager& msh,
-                  volatile RobotState& st, FaceEmotion& emo, RobotTimer& tmr)
+                  VoiceManager& vc, AiJobQueue& aq, volatile RobotState& st, FaceEmotion& emo, RobotTimer& tmr)
         : server(80), nvs(n), led(l), display(d), memory(mem), pomodoro(pomo),
           touchSensor(touch), tools(t), brain(b), sfx(s), portal(cp), power(pw),
-          personality(pm), alarms(am), cameras(cam), mesh(msh),
+          personality(pm), alarms(am), cameras(cam), mesh(msh), voice(vc), aiQueue(aq),
           currentState(st), currentEmotion(emo), activeTimer(tmr) {}
 
     void ensureHttpStarted() {
         if (!routesRegistered) {
-            static const char* hdrs[] = {"User-Agent"};
-            server.collectHeaders(hdrs, 1);
+            static const char* hdrs[] = {"User-Agent", "Authorization"};
+            server.collectHeaders(hdrs, 2);
             server.onBadReq = [this](const char* reason) {
                 if (portal.isActive()) {
                     portal.logDebug(String("SOCK_") + reason);

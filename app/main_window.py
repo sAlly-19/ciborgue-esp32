@@ -99,7 +99,12 @@ class CiborgueWorkbenchWindow(QMainWindow):
         self.mic_listener = MicrophoneListener(
             signals=self.signals,
             send_serial_fn=self.serial_bridge.send_cmd,
-            is_tts_busy_fn=lambda: self.tts_manager.is_busy() or self.face_canvas.state == "SPEAK",
+            is_tts_busy_fn=lambda: (
+                self.tts_manager.is_busy()
+                or self.face_canvas.state == "SPEAK"
+                or bool(self.face_canvas.telemetry.get("tts_speaking", False))
+                or bool(self.face_canvas.telemetry.get("mic_listening", False))
+            ),
             get_api_key_fn=self._get_current_api_key,
         ) if auto_start_services else None
         if mics:
@@ -113,7 +118,8 @@ class CiborgueWorkbenchWindow(QMainWindow):
         if self.auto_start_services:
             self.serial_bridge.start()
             self.tts_manager.start()
-            if self.mic_listener:
+            pc_mic_enabled = str(os.getenv("CIBORGUE_AUDIO_INPUT", "device") or "device").strip().lower() == "pc"
+            if self.mic_listener and pc_mic_enabled:
                 self.mic_listener.start()
             self.mesh_manager.start()
             self.camera_bridge.start()
@@ -238,10 +244,12 @@ class CiborgueWorkbenchWindow(QMainWindow):
             on_brightness_apply=lambda lvl: self.serial_bridge.send_cmd(f"CMD:TFT_BRI={lvl}"),
             on_voice_changed=self.on_voice_changed,
             on_mic_changed=self.on_mic_changed,
-            on_test_voice=lambda: self.signals.say_requested.emit(
-                "Oi! Estou pronto na nova bancada com Multi-Ciborgue e integração com câmeras Wi-Fi."
+            on_test_voice=lambda: self.on_say_requested(
+                "Oi! Teste de voz direto pelo alto-falante do Ciborgue.",
+                origin="pc",
             ),
             on_listen_now=self.on_trigger_listen_now,
+            on_wake_thresh_apply=lambda pct: self.serial_bridge.send_cmd(f"CMD:WAKE_THRESH={pct}"),
             parent=self,
         )
         stage_scroll = QScrollArea()
@@ -454,9 +462,15 @@ class CiborgueWorkbenchWindow(QMainWindow):
         self.face_canvas.trigger_emotion_impulse("LOVE")
         self.append_log("<b>[Carinho]</b> O Ciborgue recebeu carinho na cabeca (GPIO 1 / Tela).", category="Conversa")
 
+    def _using_device_audio(self) -> bool:
+        out_mode = str(os.getenv("CIBORGUE_AUDIO_OUTPUT", "device") or "device").strip().lower()
+        return out_mode != "pc" and bool(self.face_canvas.telemetry.get("sfx_physical", True))
+
     def on_voice_changed(self, idx: int):
-        voice_code = self.stage_panel.cmb_voice.itemData(idx) or "Edge-Antonio"
+        voice_code = self.stage_panel.cmb_voice.itemData(idx) or "Puck"
         self.tts_manager.selected_voice = voice_code
+        if not str(voice_code).startswith("Edge-"):
+            self.serial_bridge.send_cmd(f"CMD:TTS_VOICE={voice_code}")
         self.append_log(f"Voz alterada para <b>{self.stage_panel.cmb_voice.currentText()}</b>.", category="Sistema")
 
     def on_mic_changed(self, idx: int):
@@ -467,6 +481,13 @@ class CiborgueWorkbenchWindow(QMainWindow):
         self.append_log(f"Microfone alterado para <b>{self.stage_panel.cmb_mic.currentText()}</b>.", category="Sistema")
 
     def on_trigger_listen_now(self):
+        pc_mic = str(os.getenv("CIBORGUE_AUDIO_INPUT", "device") or "device").strip().lower() == "pc"
+        serial_conn = self.serial_bridge.ser
+        device_connected = bool(self.serial_bridge.wifi_ip or (serial_conn and serial_conn.is_open))
+        if not pc_mic and device_connected and bool(self.face_canvas.telemetry.get("sfx_physical", True)):
+            self.serial_bridge.send_cmd("CMD:LISTEN")
+            self.append_log("<b>[ESP32 INMP441]</b> Escuta ativada diretamente no robo.", category="Conversa")
+            return
         if self.mic_listener is not None:
             self.mic_listener.trigger_push_to_talk()
         self.append_log("<b>[Push-to-Talk]</b> Microfone ativado para comando de voz.", category="Conversa")
@@ -483,10 +504,10 @@ class CiborgueWorkbenchWindow(QMainWindow):
         self.lbl_conn_badge.setText(port_info if connected else f"Desconectado · {port_info}")
 
     def on_state_changed(self, state: str):
-        if state == "SPEAK" and not self.tts_manager.is_playing:
+        if state == "SPEAK" and not self.tts_manager.is_playing and not self._using_device_audio():
             return
         self.face_canvas.state = state
-        if state == "THINK":
+        if state == "THINK" and not self._using_device_audio() and not self.face_canvas.telemetry.get("sfx_mute", False):
             play_sfx_async("think")
 
     def apply_selected_emotion(self, index: int):
@@ -506,10 +527,34 @@ class CiborgueWorkbenchWindow(QMainWindow):
         self.face_canvas.led_rgb = (r, g, b)
         self.face_canvas.led_mode = mode
 
-    def on_say_requested(self, text: str):
+    def on_say_requested(self, text: str, origin: str = "unknown"):
+        clean = (text or "").strip()
+        if not clean:
+            return
+        audio_output = str(os.getenv("CIBORGUE_AUDIO_OUTPUT", "device") or "device").strip().lower()
+        if audio_output not in ("device", "auto", "pc"):
+            audio_output = "device"
+        has_physical_audio = bool(self.face_canvas.telemetry.get("sfx_physical", True))
+        serial_conn = self.serial_bridge.ser
+        device_connected = bool(self.serial_bridge.wifi_ip or (serial_conn and serial_conn.is_open))
+
+        if origin in ("device", "unknown"):
+            if audio_output != "pc" and has_physical_audio:
+                self.append_log(f"<b>CIBORGUE (ESP32):</b> {clean}", category="Conversa")
+                return
+        elif origin == "pc":
+            if audio_output in ("device", "auto") and has_physical_audio and device_connected:
+                single_line = " ".join(clean.split())[:320]
+                self.append_log(f"<b>CIBORGUE (ESP32):</b> {single_line}", category="Conversa")
+                self.serial_bridge.send_cmd(f"CMD:SAY={single_line}")
+                return
+            if audio_output == "device" and has_physical_audio:
+                self.append_log(f"<b>CIBORGUE (ESP32 offline):</b> {clean}", category="Conversa")
+                return
+
         if self.face_canvas.state != "SPEAK":
             self.face_canvas.state = "THINK"
-        self.tts_manager.enqueue(text)
+        self.tts_manager.enqueue(clean)
 
     def on_speech_playback_started(self, text: str):
         self.face_canvas.state = "SPEAK"
@@ -520,9 +565,12 @@ class CiborgueWorkbenchWindow(QMainWindow):
         brightness = data.get("tft_brightness")
         if isinstance(brightness, int):
             self.stage_panel.sync_brightness_from_device(brightness)
+        wake_thresh = data.get("wake_thresh")
+        if isinstance(wake_thresh, int) and not isinstance(wake_thresh, bool):
+            self.stage_panel.sync_wake_thresh_from_device(wake_thresh)
 
         new_state = data.get("state", self.face_canvas.state)
-        if not self.tts_manager.is_busy() and new_state != "SPEAK":
+        if not self.tts_manager.is_busy() and (new_state != "SPEAK" or self._using_device_audio()):
             self.face_canvas.state = new_state
 
         new_emo = data.get("emotion", self.face_canvas.emotion)
@@ -572,7 +620,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
         )
         if dlg.exec() == ConfirmDialog.Accepted:
             self.serial_bridge.send_cmd("CMD:CLEAR_HISTORY")
-            self.ops_page.txt_log.clear()
+            self.ops_page.clear_logs()
             self.toast_banner.show_message("info", "Historico limpo no painel e enviado comando ao ESP32.")
 
     # ==================== MULTI-CIBORGUE ====================
@@ -726,7 +774,7 @@ class CiborgueWorkbenchWindow(QMainWindow):
             if res.get("snapshot"):
                 self.signals.camera_frame_ready.emit(cam_id, res["snapshot"])
             if res.get("ok"):
-                self.signals.say_requested.emit(res["text"])
+                self.signals.say_requested.emit(res["text"], "pc")
             else:
                 self.signals.toast_requested.emit("warning", res.get("text", "Falha ao analisar imagem."))
 

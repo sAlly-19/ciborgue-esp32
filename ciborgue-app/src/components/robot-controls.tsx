@@ -1,9 +1,9 @@
 import * as Haptics from 'expo-haptics';
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
-import { ApiError, integer } from '../api/protocol';
+import { ApiError, integer, type Body } from '../api/protocol';
 import { TOUCH_TARGET } from '../constants/layout';
-import { colors, effects, emotions, legacyEmotions, legacySounds, namedEffects, sounds, states } from '../constants/robot';
+import { colors, effects, emotions, legacyEmotions, legacySounds, namedEffects, sounds, states, ttsVoices } from '../constants/robot';
 import { useResponsive } from '../hooks/use-responsive';
 import { send, useRobot } from '../stores/robot';
 import { rgb } from '../utils/format';
@@ -286,22 +286,29 @@ export function AudioControls() {
   const mute = useRobot(s => s?.mute ?? false);
   const chirps = useRobot(s => s?.chirps ?? false);
   const sfxPhysical = useRobot(s => s?.sfxPhysical);
+  const micVad = useRobot(s => s?.micVad ?? true);
+  const wakeThresh = useRobot(s => s?.wakeThresh ?? 75);
+  const micRms = useRobot(s => s?.micRms ?? NaN);
+  const micListening = useRobot(s => s?.micListening ?? false);
+  const ttsVoice = useRobot(s => s?.ttsVoice || 'Puck');
   const availableSounds = useRobot(s => s?.capabilities?.sounds);
   const { items, confirmed } = catalog(sounds, availableSounds, legacySounds);
   const { isWideExpanded } = useResponsive();
   const disabled = useDisabled();
   const a = useAction();
   const [draft, setDraft] = useState<number>();
-  const [retry, setRetry] = useState<{ volume: number } | { mute: boolean } | { idle_chirps: boolean } | { play: string }>();
+  const [wakeDraft, setWakeDraft] = useState<number>();
+  const [retry, setRetry] = useState<{ endpoint: 'audio' | 'listen'; body: Body; playId?: string }>();
   const [showSounds, setShowSounds] = useState(false);
   const [dragging, setDragging] = useState(false);
 
-  function apply(body: NonNullable<typeof retry>) {
-    setRetry(body);
+  function apply(body: Body, endpoint: 'audio' | 'listen' = 'audio', playId?: string) {
+    setRetry({ endpoint, body, playId });
     void a.run(async () => {
-      await send('audio', body);
+      await send(endpoint, body);
       setRetry(undefined);
       setDraft(undefined);
+      setWakeDraft(undefined);
     });
   }
 
@@ -309,6 +316,68 @@ export function AudioControls() {
     <>
       {sfxPhysical === false && (
         <Notice text="Áudio físico desativado neste firmware (ENABLE_PHYSICAL_AUDIO = 0)." />
+      )}
+      {sfxPhysical === true && (
+        <>
+          <Txt muted>
+            Microfone INMP441 · {Number.isFinite(micRms) ? `${Math.round(micRms)} RMS` : 'Sem leitura'}
+            {micListening ? ' · Ouvindo' : ''}
+          </Txt>
+          <Action
+            title="Ouvir agora (INMP441)"
+            icon="mic-outline"
+            active
+            disabled={disabled}
+            onPress={() => apply({}, 'listen')}
+          />
+          <Toggle
+            label="Escuta contínua (VAD)"
+            value={micVad}
+            disabled={disabled}
+            onChange={mic_vad => apply({ mic_vad })}
+          />
+          <Txt>Sensibilidade Ciborgue · {wakeDraft ?? wakeThresh}%</Txt>
+          <Range
+            accessibilityLabel="Sensibilidade Ciborgue"
+            minimumValue={50}
+            maximumValue={95}
+            step={1}
+            value={wakeDraft ?? wakeThresh}
+            style={{ height: TOUCH_TARGET }}
+            disabled={a.pending}
+            onValueChange={setWakeDraft}
+            onSlidingComplete={value => {
+              setWakeDraft(value);
+              if (!disabled) apply({ wake_thresh: value });
+            }}
+          />
+          <Txt muted>Voz do robô (Gemini TTS)</Txt>
+          <Choices
+            grid
+            minCell={96}
+            maxColumns={3}
+            items={ttsVoices}
+            selected={ttsVoice}
+            disabled={disabled}
+            onSelect={tts_voice => apply({ tts_voice })}
+          />
+          <Grid minCell={135} maxColumns={2} gap={8}>
+            <Action
+              fill
+              title="Testar alto-falante"
+              icon="volume-high-outline"
+              disabled={disabled}
+              onPress={() => apply({ test_speaker: true })}
+            />
+            <Action
+              fill
+              title="Testar microfone"
+              icon="pulse-outline"
+              disabled={disabled}
+              onPress={() => apply({ test_mic: true })}
+            />
+          </Grid>
+        </>
       )}
       <Txt>Volume · {draft ?? volume}%</Txt>
       <Range
@@ -341,9 +410,9 @@ export function AudioControls() {
               title={title}
               icon="play-outline"
               fill
-              pending={a.pending && !!retry && 'play' in retry && retry.play === play}
+              pending={a.pending && retry?.playId === play}
               disabled={disabled || !confirmed.has(play)}
-              onPress={() => apply({ play })}
+              onPress={() => apply({ play }, 'audio', play)}
             />
           ))}
         </Grid>
@@ -352,8 +421,8 @@ export function AudioControls() {
       {retry && a.failed && (
         <Action
           title="Tentar novamente"
-          disabled={disabled || ('play' in retry && !confirmed.has(retry.play))}
-          onPress={() => apply(retry)}
+          disabled={disabled || (!!retry.playId && !confirmed.has(retry.playId))}
+          onPress={() => apply(retry.body, retry.endpoint, retry.playId)}
         />
       )}
     </>

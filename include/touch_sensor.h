@@ -10,8 +10,11 @@
 #include "personality_manager.h"
 
 extern void notifyUserActivity();
+extern bool isRobotSleeping();
+extern void scheduleSleepyPetRestore(unsigned long holdMs);
 extern void setRobotEmotion(FaceEmotion emotion);
 extern bool handlePriorityTapAction();
+extern void speakOutLoud(const String& text);
 
 class TouchHeadSensor {
 private:
@@ -43,28 +46,33 @@ public:
 
     void begin() {
 #if ENABLE_TOUCH_SENSOR
-        // Calibra a linha de base capacitiva do GPIO 1 no boot
-        uint32_t sum = 0;
+        // Aquecimento do Touch FSM v2 (22-bit) do ESP32-S3 + rejeicao de leituras saturadas no boot
+        for (int w = 0; w < 6; w++) {
+            (void)touchRead(PIN_TOUCH_HEAD);
+            delay(12);
+        }
+        uint64_t sum = 0;
         int validSamples = 0;
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 16; i++) {
             uint32_t v = touchRead(PIN_TOUCH_HEAD);
-            if (v > 0) {
+            if (v > 100U && v < 2500000U) {
                 sum += v;
                 validSamples++;
             }
-            delay(8);
+            delay(10);
         }
-        if (validSamples > 0) {
-            baseline = (float)sum / (float)validSamples;
-            calibrated = true;
-            Serial.printf("EVT:LOG=Sensor Touch de Carinho (GPIO %d) calibrado (baseline=%.0f)\n",
-                          PIN_TOUCH_HEAD, baseline);
-        }
+        baseline = (validSamples >= 4) ? (float)(sum / (uint64_t)validSamples) : 16000.0f;
+        calibrated = true;
+        serialPrintf("EVT:LOG=Sensor Touch de Carinho (GPIO %d) calibrado (baseline=%.0f)\n",
+                     PIN_TOUCH_HEAD, baseline);
 #endif
     }
 
-    void triggerPetReaction(bool speakOutLoud = true, bool fromPhysicalTouch = false) {
-        notifyUserActivity();
+    void triggerPetReaction(bool shouldSpeak = true, bool fromPhysicalTouch = false) {
+        const bool wasSleeping = isRobotSleeping();
+        if (!wasSleeping) {
+            notifyUserActivity();
+        }
         if (fromPhysicalTouch && handlePriorityTapAction()) {
             lastPetReactionMillis = millis();
             return;
@@ -72,22 +80,33 @@ public:
         lastPetReactionMillis = millis();
         FaceEmotion emo = personality.onPet();
         setRobotEmotion(emo);
-        if (emo == EMO_SHAME) {
-            led.setCustomColor(255, 110, 170, LED_MODE_PULSE);
-            sfx.play(SFX_SHAME, personality.reactionGain(true));
+        if (!wasSleeping) {
+            if (emo == EMO_SHAME) {
+                led.setCustomColor(255, 110, 170, LED_MODE_PULSE);
+            } else {
+                led.setCustomColor(255, 50, 150, LED_MODE_PULSE);
+            }
         } else {
-            led.setCustomColor(255, 50, 150, LED_MODE_PULSE);
-            sfx.play(emo == EMO_HAPPY ? SFX_HAPPY : SFX_LOVE, personality.reactionGain(true));
+            // Reacao fofa sonolenta: mantem brilho suave e volta a SLEEPY apos 6s
+            scheduleSleepyPetRestore(6000UL);
+        }
+        const float gain = wasSleeping ? 0.35f : personality.reactionGain(true);
+        if (emo == EMO_SHAME) {
+            sfx.play(SFX_SHAME, gain);
+        } else {
+            sfx.play(emo == EMO_HAPPY ? SFX_HAPPY : SFX_LOVE, gain);
         }
 
-        Serial.println("EVT:PET=1");
+        serialWriteLine("EVT:PET=1");
 
-        if (speakOutLoud && currentState != STATE_SPEAK && currentState != STATE_THINK) {
-            const char* phrase = (emo == EMO_SHAME)
-                ? "Ai... assim eu fico até sem graça com tanto carinho!"
-                : PET_PHRASES[phraseIndex % 4];
+        if (shouldSpeak && currentState != STATE_SPEAK && currentState != STATE_THINK && currentState != STATE_LISTEN) {
+            const char* phrase = wasSleeping
+                ? "Hmm... que carinho gostoso, vou continuar tirando meu cochilo..."
+                : ((emo == EMO_SHAME)
+                    ? "Ai... assim eu fico até sem graça com tanto carinho!"
+                    : PET_PHRASES[phraseIndex % 4]);
             phraseIndex++;
-            Serial.printf("EVT:SAY=%s\n", phrase);
+            ::speakOutLoud(phrase);
         }
     }
 
@@ -106,8 +125,8 @@ public:
         // Evita disparo dentro do cooldown curto, mas permite toque prioritário durante alarme/widget/desk-clock
         bool canInterrupt = handlePriorityTapActionCheckOnly();
         if (!canInterrupt) {
-            if (currentState == STATE_SPEAK || currentState == STATE_THINK) return;
-            if (now - lastPetReactionMillis < 7000) return;
+            if (currentState == STATE_SPEAK || currentState == STATE_THINK || currentState == STATE_LISTEN) return;
+            if (now - lastPetReactionMillis < 6000) return;
         } else if (now - lastPetReactionMillis < 900) {
             return;
         }
@@ -115,20 +134,25 @@ public:
         float val = (float)touchRead(PIN_TOUCH_HEAD);
         if (val <= 100.0f) return;
 
-        // No ESP32-S3, o valor capacitivo sobe significativamente quando o dedo toca o pino/pad
-        float threshold = max(baseline + 8500.0f, baseline * 1.42f);
+        // No ESP32-S3 (22-bit, teto 4.194.303), o valor sobe ao tocar; nunca deixar threshold > 3.900.000
+        float deltaReq = max(2200.0f, baseline * 0.22f);
+        float threshold = min(3900000.0f, baseline + deltaReq);
         if (val > threshold) {
             consecutiveHits++;
-            if (consecutiveHits >= 4) { // 160ms de toque contínuo confirmado
+            if (consecutiveHits >= 3) { // 120ms de toque contínuo confirmado
                 consecutiveHits = 0;
-                Serial.printf("EVT:LOG=Toque físico detectado no GPIO %d (leitura=%.0f, base=%.0f)\n",
-                              PIN_TOUCH_HEAD, val, baseline);
+                serialPrintf("EVT:LOG=Toque físico detectado no GPIO %d (leitura=%.0f, base=%.0f)\n",
+                             PIN_TOUCH_HEAD, val, baseline);
                 triggerPetReaction(true, true);
             }
         } else {
             consecutiveHits = 0;
-            // Adaptação lenta de deriva térmica/umidade
-            baseline = 0.995f * baseline + 0.005f * val;
+            // Se soltou o dedo apos boot/saturacao, desce baseline rapido; so sobe devagar longe de toque
+            if (val < baseline) {
+                baseline = 0.80f * baseline + 0.20f * val;
+            } else if (val < baseline + deltaReq * 0.35f) {
+                baseline = 0.997f * baseline + 0.003f * val;
+            }
         }
 #endif
     }

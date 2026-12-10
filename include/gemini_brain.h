@@ -6,8 +6,10 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include <vector>
 #include "config.h"
+#include "serial_io.h"
 #include "nvs_config.h"
 #include "memory_manager.h"
 #include "tools_controller.h"
@@ -34,6 +36,7 @@ private:
     String lastReplyText = "Ciborgue Pronto";
     int consecutiveTransportFails = 0;
     unsigned long circuitOpenUntil = 0;
+    unsigned long activeDeadlineMs = 0;
 
     const char* BASE_SYSTEM_PROMPT =
         "Você é o 'Ciborgue', um robô de mesa inteligente, expressivo, ágil e verdadeiro assistente pessoal. "
@@ -84,30 +87,47 @@ private:
         }
     }
 
-    int sendGeminiPostSingle(const String& apiKey, const char* modelName, const String& payloadStr, String& responseOut) {
-        tlsClient.setInsecure();
-        tlsClient.setTimeout(6);
+    int sendGeminiPostSingleRaw(const String& apiKey, const char* modelName,
+                                const uint8_t* payloadBytes, size_t payloadLen,
+                                String& responseOut, uint32_t readTimeoutMs = GEMINI_CONNECT_TIMEOUT_MS) {
+        TlsNetGuard tlsGuard(pdMS_TO_TICKS(readTimeoutMs + 3000UL));
+        if (!tlsGuard.acquired()) {
+            return -1;
+        }
+        WiFiClientSecure localTls;
+        localTls.setInsecure();
+        localTls.setTimeout(max((uint32_t)6, (uint32_t)(readTimeoutMs / 1000UL + 2UL)));
 
         HTTPClient https;
-        https.setReuse(true);
+        https.setReuse(false);
         String url = String("https://generativelanguage.googleapis.com/v1beta/models/") +
                      modelName + ":generateContent?key=" + apiKey;
 
-        if (!https.begin(tlsClient, url)) {
+        if (!https.begin(localTls, url)) {
+            localTls.stop();
             return -1;
         }
         https.addHeader("Content-Type", "application/json");
-        https.setTimeout(GEMINI_CONNECT_TIMEOUT_MS);
+        https.setTimeout(readTimeoutMs);
 
-        int httpCode = https.POST(payloadStr);
+        int httpCode = https.POST(const_cast<uint8_t*>(payloadBytes), payloadLen);
         if (httpCode > 0) {
             responseOut = https.getString();
         }
         https.end();
+        localTls.stop();
         return httpCode;
     }
 
-    int sendGeminiPost(const String& apiKey, const String& payloadStr, String& responseOut, String& usedModelInOut) {
+    int sendGeminiPostSingle(const String& apiKey, const char* modelName, const String& payloadStr, String& responseOut) {
+        return sendGeminiPostSingleRaw(apiKey, modelName,
+                                       reinterpret_cast<const uint8_t*>(payloadStr.c_str()),
+                                       payloadStr.length(), responseOut, GEMINI_CONNECT_TIMEOUT_MS);
+    }
+
+    int sendGeminiPostRaw(const String& apiKey, const uint8_t* payloadBytes, size_t payloadLen,
+                          String& responseOut, String& usedModelInOut,
+                          uint32_t readTimeoutMs = GEMINI_CONNECT_TIMEOUT_MS) {
         const char* models[] = {
             "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
@@ -118,7 +138,7 @@ private:
 
         if (usedModelInOut.length() > 0) {
             responseOut = "";
-            int prefCode = sendGeminiPostSingle(apiKey, usedModelInOut.c_str(), payloadStr, responseOut);
+            int prefCode = sendGeminiPostSingleRaw(apiKey, usedModelInOut.c_str(), payloadBytes, payloadLen, responseOut, readTimeoutMs);
             if (prefCode == 200) {
                 consecutiveTransportFails = 0;
                 circuitOpenUntil = 0;
@@ -132,12 +152,22 @@ private:
         int lastCode = -1;
         int transportFailsThisCall = 0;
         for (int attempt = 0; attempt < numModels; attempt++) {
+            if (activeDeadlineMs > 0 && (long)(millis() - activeDeadlineMs) >= 0) {
+                Serial.println("EVT:LOG=[Gemini] Deadline atingido, interrompendo tentativas.");
+                break;
+            }
             int i = (preferredModelIdx + attempt) % numModels;
             if (usedModelInOut.length() > 0 && usedModelInOut.equals(models[i])) {
                 continue;
             }
+            uint32_t effTimeout = readTimeoutMs;
+            if (activeDeadlineMs > 0) {
+                long rem = (long)(activeDeadlineMs - millis());
+                if (rem <= 300) break;
+                effTimeout = min(readTimeoutMs, (uint32_t)rem);
+            }
             responseOut = "";
-            int code = sendGeminiPostSingle(apiKey, models[i], payloadStr, responseOut);
+            int code = sendGeminiPostSingleRaw(apiKey, models[i], payloadBytes, payloadLen, responseOut, effTimeout);
             lastCode = code;
             if (code == 200) {
                 preferredModelIdx = i;
@@ -176,6 +206,152 @@ private:
         return lastCode;
     }
 
+    int sendGeminiPost(const String& apiKey, const String& payloadStr, String& responseOut, String& usedModelInOut) {
+        return sendGeminiPostRaw(apiKey,
+                                 reinterpret_cast<const uint8_t*>(payloadStr.c_str()),
+                                 payloadStr.length(), responseOut, usedModelInOut, GEMINI_CONNECT_TIMEOUT_MS);
+    }
+
+    String runToolLoop(const String& apiKey, JsonDocument& reqDoc, const String& historyUserEntry,
+                       const uint8_t* rawOverrideBytes = nullptr, size_t rawOverrideLen = 0,
+                       bool playThinkSfx = true) {
+        String activeModel = "";
+        String fallbackToolSummary = "";
+        if (playThinkSfx) {
+            sfx.play(SFX_THINK, 0.85f);
+        }
+
+        bool explicitEmotionChangedByTool = false;
+        for (int round = 0; round < 2; round++) {
+            String rawResp;
+            int status = -1;
+            if (round == 0 && rawOverrideBytes != nullptr && rawOverrideLen > 0) {
+                status = sendGeminiPostRaw(apiKey, rawOverrideBytes, rawOverrideLen, rawResp, activeModel, 14000);
+            } else {
+                String payload;
+                serializeJson(reqDoc, payload);
+                status = sendGeminiPost(apiKey, payload, rawResp, activeModel);
+            }
+
+            if (status != 200) {
+                Serial.printf("EVT:LOG=Erro HTTP Gemini (%d): %s\n", status, rawResp.substring(0, 140).c_str());
+                if (fallbackToolSummary.length() > 0) {
+                    appendToHistory("user", historyUserEntry);
+                    appendToHistory("model", fallbackToolSummary);
+                    lastReplyText = fallbackToolSummary;
+                    return fallbackToolSummary;
+                }
+                return "";
+            }
+
+            JsonDocument respDoc;
+            DeserializationError err = deserializeJson(respDoc, rawResp);
+            if (err) {
+                Serial.printf("EVT:LOG=Erro JSON Gemini: %s\n", err.c_str());
+                break;
+            }
+
+            JsonArray parts = respDoc["candidates"][0]["content"]["parts"].as<JsonArray>();
+            if (parts.isNull() || parts.size() == 0) {
+                break;
+            }
+
+            bool hasFunctionCall = false;
+            String directText = "";
+            for (JsonObject part : parts) {
+                if (part["functionCall"].is<JsonObject>()) {
+                    hasFunctionCall = true;
+                } else if (part["text"].is<const char*>()) {
+                    directText += part["text"].as<String>();
+                }
+            }
+
+            if (!hasFunctionCall) {
+                String checkUpper = directText;
+                checkUpper.trim();
+                checkUpper.toUpperCase();
+                if (checkUpper == "[IGNORE]" || checkUpper.startsWith("[IGNORE]") || checkUpper == "IGNORE") {
+                    return "[IGNORE]";
+                }
+                if (checkUpper == "[WAKE]" || checkUpper.startsWith("[WAKE]")) {
+                    return "[WAKE]";
+                }
+                if (!explicitEmotionChangedByTool) {
+                    extractAndApplyEmotionTag(directText);
+                }
+                if (directText.length() > 0) {
+                    appendToHistory("user", historyUserEntry);
+                    appendToHistory("model", directText);
+                    lastReplyText = directText;
+                    return directText;
+                }
+                break;
+            }
+
+            JsonArray contents = reqDoc["contents"].as<JsonArray>();
+            contents.add(respDoc["candidates"][0]["content"]);
+
+            JsonObject fnRespTurn = contents.add<JsonObject>();
+            fnRespTurn["role"] = "user";
+            JsonArray fnRespParts = fnRespTurn["parts"].to<JsonArray>();
+
+            String memoryProposalReply;
+            for (JsonObject part : parts) {
+                if (part["functionCall"].is<JsonObject>()) {
+                    JsonObject fc = part["functionCall"].as<JsonObject>();
+                    String fnName = fc["name"] | "";
+                    JsonObjectConst fnArgs = fc["args"].as<JsonObjectConst>();
+
+                    String toolResult;
+                    if (fnName == "salvar_memoria_usuario") {
+                        String acao = fnArgs["acao"] | "adicionar";
+                        acao.trim();
+                        acao.toLowerCase();
+                        String fact = fnArgs["fato"] | "";
+                        if (acao == "confirmar") {
+                            memory.handleConversationMemory("confirme a memoria", toolResult);
+                        } else if (acao == "cancelar") {
+                            memory.handleConversationMemory("cancele a memoria", toolResult);
+                        } else if (acao == "limpar") {
+                            toolResult = tools.toolSalvarMemoria("limpar", "");
+                        } else {
+                            if (memoryProposalReply.isEmpty()) {
+                                memoryProposalReply = memory.proposeConversationMemory(fact);
+                            }
+                            toolResult = memoryProposalReply;
+                        }
+                    } else {
+                        if (fnName == "mudar_expressao_rosto") {
+                            explicitEmotionChangedByTool = true;
+                        }
+                        toolResult = tools.executeToolCall(fnName, fnArgs);
+                    }
+                    if (fallbackToolSummary.length() > 0) fallbackToolSummary += " ";
+                    fallbackToolSummary += toolResult;
+
+                    JsonObject rp = fnRespParts.add<JsonObject>();
+                    if (fc["id"].is<const char*>()) {
+                        rp["functionResponse"]["id"] = fc["id"].as<String>();
+                    }
+                    rp["functionResponse"]["name"] = fnName;
+                    rp["functionResponse"]["response"]["result"] = toolResult;
+                }
+            }
+            if (!memoryProposalReply.isEmpty()) {
+                lastReplyText = memoryProposalReply;
+                return memoryProposalReply;
+            }
+        }
+
+        if (fallbackToolSummary.length() > 0) {
+            appendToHistory("user", historyUserEntry);
+            appendToHistory("model", fallbackToolSummary);
+            lastReplyText = fallbackToolSummary;
+            return fallbackToolSummary;
+        }
+        return "";
+    }
+
 public:
     GeminiBrain(NvsConfigManager& n, MemoryManager& m, ToolsController& t,
                 OfflineCommandEngine& off, SfxSynth& s, PersonalityManager& pm)
@@ -200,7 +376,13 @@ public:
         Serial.println("EVT:LOG=Histórico de conversa na memória RAM do ESP32 limpo.");
     }
 
-    String ask(const String& userPrompt) {
+    String ask(const String& userPrompt, unsigned long deadlineMs = 0) {
+        activeDeadlineMs = deadlineMs;
+        struct DeadlineReset {
+            unsigned long& ref;
+            ~DeadlineReset() { ref = 0; }
+        } deadlineGuard{activeDeadlineMs};
+
         personality.onInteraction();
         setRobotEmotion(EMO_NEUTRAL);
 
@@ -247,110 +429,109 @@ public:
         JsonArray toolsArr = reqDoc["tools"].to<JsonArray>();
         tools.populateToolsSchema(toolsArr);
 
-        String activeModel = "";
-        String fallbackToolSummary = "";
-        sfx.play(SFX_THINK, 0.85f);
+        String res = runToolLoop(apiKey, reqDoc, userPrompt);
+        if (res.length() > 0) return res;
+        String offFallback = offlineEngine.handleOffline(userPrompt);
+        lastReplyText = offFallback;
+        return offFallback;
+    }
 
-        for (int round = 0; round < 2; round++) {
-            String payload;
-            serializeJson(reqDoc, payload);
-
-            String rawResp;
-            int status = sendGeminiPost(apiKey, payload, rawResp, activeModel);
-            if (status != 200) {
-                Serial.printf("EVT:LOG=Erro HTTP Gemini (%d): %s\n", status, rawResp.substring(0, 140).c_str());
-                if (fallbackToolSummary.length() > 0) {
-                    appendToHistory("user", userPrompt);
-                    appendToHistory("model", fallbackToolSummary);
-                    lastReplyText = fallbackToolSummary;
-                    return fallbackToolSummary;
-                }
-                String offFallback = offlineEngine.handleOffline(userPrompt);
-                lastReplyText = offFallback;
-                return offFallback;
-            }
-
-            JsonDocument respDoc;
-            DeserializationError err = deserializeJson(respDoc, rawResp);
-            if (err) {
-                Serial.printf("EVT:LOG=Erro JSON Gemini: %s\n", err.c_str());
-                break;
-            }
-
-            JsonArray parts = respDoc["candidates"][0]["content"]["parts"].as<JsonArray>();
-            if (parts.isNull() || parts.size() == 0) {
-                break;
-            }
-
-            bool hasFunctionCall = false;
-            String directText = "";
-
-            for (JsonObject part : parts) {
-                if (part["functionCall"].is<JsonObject>()) {
-                    hasFunctionCall = true;
-                } else if (part["text"].is<const char*>()) {
-                    directText += part["text"].as<String>();
-                }
-            }
-
-            if (!hasFunctionCall) {
-                extractAndApplyEmotionTag(directText);
-                if (directText.length() > 0) {
-                    appendToHistory("user", userPrompt);
-                    appendToHistory("model", directText);
-                    lastReplyText = directText;
-                    return directText;
-                }
-                break;
-            }
-
-            contents.add(respDoc["candidates"][0]["content"]);
-
-            JsonObject fnRespTurn = contents.add<JsonObject>();
-            fnRespTurn["role"] = "user";
-            JsonArray fnRespParts = fnRespTurn["parts"].to<JsonArray>();
-
-            String memoryProposalReply;
-            for (JsonObject part : parts) {
-                if (part["functionCall"].is<JsonObject>()) {
-                    JsonObject fc = part["functionCall"].as<JsonObject>();
-                    String fnName = fc["name"] | "";
-                    JsonObjectConst fnArgs = fc["args"].as<JsonObjectConst>();
-
-                    String toolResult;
-                    if (fnName == "salvar_memoria_usuario") {
-                        if (memoryProposalReply.isEmpty()) {
-                            String fact = fnArgs["fato"] | "";
-                            memoryProposalReply = memory.proposeConversationMemory(fact);
-                        }
-                        toolResult = memoryProposalReply;
-                    } else {
-                        toolResult = tools.executeToolCall(fnName, fnArgs);
-                    }
-                    if (fallbackToolSummary.length() > 0) fallbackToolSummary += " ";
-                    fallbackToolSummary += toolResult;
-
-                    JsonObject rp = fnRespParts.add<JsonObject>();
-                    if (fc["id"].is<const char*>()) {
-                        rp["functionResponse"]["id"] = fc["id"].as<String>();
-                    }
-                    rp["functionResponse"]["name"] = fnName;
-                    rp["functionResponse"]["response"]["result"] = toolResult;
-                }
-            }
-            if (!memoryProposalReply.isEmpty()) {
-                lastReplyText = memoryProposalReply;
-                return memoryProposalReply;
-            }
+    String askAudioWav(const char* wavBase64, size_t b64Len, bool requireWakeWord = false) {
+        if (!wavBase64 || b64Len < 16) return "";
+        if (!requireWakeWord) {
+            personality.onInteraction();
+            setRobotEmotion(EMO_NEUTRAL);
         }
 
-        if (fallbackToolSummary.length() > 0) {
-            appendToHistory("user", userPrompt);
-            appendToHistory("model", fallbackToolSummary);
-            lastReplyText = fallbackToolSummary;
-            return fallbackToolSummary;
+        if (!nvs.isWifiConnected() || !nvs.hasGeminiKey() || isCircuitOpen()) {
+            if (requireWakeWord) {
+                return "[IGNORE]";
+            }
+            String offMsg;
+            if (!nvs.isWifiConnected()) {
+                offMsg = String("Estou sem Wi-Fi para processar seu áudio agora.");
+            } else if (!nvs.hasGeminiKey()) {
+                offMsg = String("Configure a chave Gemini para usar o microfone autônomo.");
+            } else {
+                offMsg = String("Estou temporariamente sem conexão com o Gemini.");
+            }
+            lastReplyText = offMsg;
+            return offMsg;
         }
-        return "Pronto!";
+
+        String apiKey = nvs.getGeminiKey();
+        String fullSystemPrompt = String(BASE_SYSTEM_PROMPT) +
+                                  memory.buildContextForGemini() +
+                                  personality.buildContextForGemini();
+
+        JsonDocument reqDoc;
+        reqDoc["system_instruction"]["parts"][0]["text"] = fullSystemPrompt;
+        reqDoc["generationConfig"]["maxOutputTokens"] = 190;
+        reqDoc["generationConfig"]["temperature"] = 0.7;
+
+        JsonArray contents = reqDoc["contents"].to<JsonArray>();
+        for (const auto& msg : history) {
+            JsonObject c = contents.add<JsonObject>();
+            c["role"] = msg.role;
+            c["parts"][0]["text"] = msg.text;
+        }
+        JsonObject currentTurn = contents.add<JsonObject>();
+        currentTurn["role"] = "user";
+        JsonArray userParts = currentTurn["parts"].to<JsonArray>();
+        JsonObject pText = userParts.add<JsonObject>();
+        pText["text"] = requireWakeWord
+            ? "Escute o áudio. Se o usuário chamou APENAS pelo seu nome ('Ciborgue', 'Ciborg', 'Ei Ciborgue', 'Olá Ciborgue') sem fazer pergunta ou pedido ainda, responda EXATAMENTE [WAKE] e nada mais. Se o usuário chamou pelo nome Ciborgue E já fez uma pergunta ou pedido na mesma frase, responda normalmente em português. Se for música, TV, ruído ambiente ou conversa sem chamar pelo nome Ciborgue, responda EXATAMENTE [IGNORE] e nada mais, sem chamar ferramentas."
+            : "Ouça o áudio do usuário em português e responda de forma curta e natural.";
+        JsonObject pAudio = userParts.add<JsonObject>();
+        pAudio["inline_data"]["mime_type"] = "audio/wav";
+        pAudio["inline_data"]["data"] = "__CIBORGUE_AUDIO_B64__";
+
+        JsonArray toolsArr = reqDoc["tools"].to<JsonArray>();
+        tools.populateToolsSchema(toolsArr);
+
+        String tmpl;
+        serializeJson(reqDoc, tmpl);
+        const char* placeholder = "__CIBORGUE_AUDIO_B64__";
+        int phPos = tmpl.indexOf(placeholder);
+        if (phPos < 0) return requireWakeWord ? String("[IGNORE]") : String("Erro ao montar áudio.");
+        size_t phLen = strlen(placeholder);
+        size_t totalLen = tmpl.length() - phLen + b64Len;
+
+        uint8_t* psBuf = static_cast<uint8_t*>(ps_malloc(totalLen + 1));
+        if (!psBuf) {
+            psBuf = static_cast<uint8_t*>(malloc(totalLen + 1));
+        }
+        if (!psBuf) {
+            if (requireWakeWord) return "[IGNORE]";
+            String memErr = "Memória insuficiente para enviar áudio ao Gemini.";
+            lastReplyText = memErr;
+            return memErr;
+        }
+        memcpy(psBuf, tmpl.c_str(), (size_t)phPos);
+        memcpy(psBuf + phPos, wavBase64, b64Len);
+        size_t tailLen = tmpl.length() - (size_t)phPos - phLen;
+        memcpy(psBuf + phPos + b64Len, tmpl.c_str() + phPos + phLen, tailLen);
+        psBuf[totalLen] = '\0';
+
+        // Substitui o marcador no reqDoc caso haja round 2 de tool calling (evita reenviar WAV)
+        currentTurn["parts"][1].remove("inline_data");
+        currentTurn["parts"][1]["text"] = "[Solicitação por voz do usuário]";
+
+        String res = runToolLoop(apiKey, reqDoc, "[Audio de voz]", psBuf, totalLen, !requireWakeWord);
+        free(psBuf);
+
+        if (res == "[IGNORE]") return "[IGNORE]";
+        if (res == "[WAKE]") return "[WAKE]";
+        if (res.length() > 0) {
+            if (requireWakeWord) {
+                personality.onInteraction();
+            }
+            return res;
+        }
+        if (requireWakeWord) return "[IGNORE]";
+        String fallback = "Não consegui entender ou conectar ao Gemini agora.";
+        lastReplyText = fallback;
+        return fallback;
     }
 
     String askShortDialog(const String& peerName, const String& topic,

@@ -239,12 +239,16 @@ inline const char* emotionToString(FaceEmotion e) {
 inline FaceEmotion stringToEmotion(String e) {
     e.toLowerCase();
     e.trim();
+    e.replace("Á", "á"); e.replace("À", "à"); e.replace("Â", "â"); e.replace("Ã", "ã");
+    e.replace("É", "é"); e.replace("Ê", "ê"); e.replace("Í", "í");
+    e.replace("Ó", "ó"); e.replace("Ô", "ô"); e.replace("Õ", "õ");
+    e.replace("Ú", "ú"); e.replace("Ç", "ç");
     if (e == "happy" || e == "feliz" || e == "alegre") return EMO_HAPPY;
     if (e == "sad" || e == "triste") return EMO_SAD;
     if (e == "angry" || e == "bravo" || e == "irritado" || e == "raiva") return EMO_ANGRY;
     if (e == "surprised" || e == "surpreso" || e == "assustado" || e == "espantado") return EMO_SURPRISED;
     if (e == "wink" || e == "piscadinha" || e == "piscar") return EMO_WINK;
-    if (e == "love" || e == "apaixonado" || e == "amor" || e == "coracao") return EMO_LOVE;
+    if (e == "love" || e == "apaixonado" || e == "amor" || e == "coracao" || e == "coração") return EMO_LOVE;
     if (e == "sleepy" || e == "sonolento" || e == "sono" || e == "cansado") return EMO_SLEEPY;
     if (e == "fear" || e == "medo" || e == "apavorado" || e == "amedrontado" || e == "pavor" || e == "susto") return EMO_FEAR;
     if (e == "disgust" || e == "nojo" || e == "nojento" || e == "eca" || e == "repulsa" || e == "enojado") return EMO_DISGUST;
@@ -259,9 +263,6 @@ inline FaceEmotion stringToEmotion(String e) {
     if (e == "cool" || e == "chavoso") return EMO_COOL;
     if (e == "crazy" || e == "louco") return EMO_CRAZY;
     if (e == "liar" || e == "mentiroso") return EMO_LIAR;
-    e.replace("É", "é");
-    e.replace("Í", "í");
-    e.replace("Á", "á");
 #define CIBORGUE_FACE(id, canonical, label, ascii) \
     if (e == canonical || e == label || e == ascii) return EMO_##id;
 #include "extra_faces.def"

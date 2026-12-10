@@ -443,7 +443,7 @@ public:
                 return tools.toolGerenciarTarefas("limpar", "", 0);
             }
             if (norm.indexOf("concluir") >= 0 || norm.indexOf("completar") >= 0 || norm.indexOf("finalizar") >= 0) {
-                int id = extractFirstInt(norm, 1);
+                int id = extractFirstInt(norm, 0);
                 return tools.toolGerenciarTarefas("concluir", "", id);
             }
             if (norm.indexOf("adicionar") >= 0 || norm.indexOf("criar") >= 0 || norm.indexOf("nova tarefa") >= 0) {

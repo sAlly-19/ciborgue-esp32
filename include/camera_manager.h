@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include "gemini_tls.h"
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <vector>
@@ -31,6 +32,30 @@ struct CameraProfile {
 
 class CameraManager {
 private:
+    static bool isAllowedSnapshotUrl(const String& url) {
+        const int authorityStart = url.startsWith("http://") ? 7 : url.startsWith("https://") ? 8 : 0;
+        if (authorityStart == 0 || url.indexOf('\r') >= 0 || url.indexOf('\n') >= 0 ||
+            url.indexOf('\\') >= 0 || url.indexOf('#') >= 0) return false;
+        int end = url.indexOf('/', authorityStart);
+        if (end < 0) end = url.length();
+        const String authority = url.substring(authorityStart, end);
+        const int colon = authority.indexOf(':');
+        const String host = colon < 0 ? authority : authority.substring(0, colon);
+        if (colon >= 0) {
+            const String portText = authority.substring(colon + 1);
+            if (portText.isEmpty() || portText.length() > 5) return false;
+            for (size_t i = 0; i < portText.length(); ++i) {
+                if (portText[i] < '0' || portText[i] > '9') return false;
+            }
+            const long port = portText.toInt();
+            if (port < 1 || port > 65535) return false;
+        }
+        IPAddress ip;
+        if (!ip.fromString(host) || ip.toString() != host) return false;
+        return ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+               (ip[0] == 192 && ip[1] == 168);
+    }
+
     Preferences prefs;
     NvsConfigManager& nvs;
     DisplayHAL& display;
@@ -215,16 +240,20 @@ private:
                 continue;
             }
 
+            WiFiClient lanClient;
+            GeminiTlsClient verifiedClient;
             HTTPClient http;
             http.setReuse(false);
             http.setTimeout(CAM_HTTP_READ_TIMEOUT_MS);
             http.setConnectTimeout(CAM_HTTP_CONNECT_TIMEOUT_MS);
-            http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
 
             bool decodedThisTick = false;
             String errorMsg = "";
 
-            if (http.begin(url)) {
+            const bool secure = url.startsWith("https://");
+            if (isAllowedSnapshotUrl(url) && (!secure || GeminiTlsClient::clockReady()) &&
+                http.begin(secure ? static_cast<WiFiClient&>(verifiedClient) : lanClient, url)) {
                 static const char* hdrs[] = {"X-Bridge-Error"};
                 http.collectHeaders(hdrs, 1);
                 int code = http.GET();
@@ -401,6 +430,10 @@ public:
             errOut = "ID da camera invalido.";
             return false;
         }
+        if (!isAllowedSnapshotUrl(url)) {
+            errOut = "Use um endereco IPv4 privado da LAN para a camera ou bridge.";
+            return false;
+        }
         if (name.length() == 0) {
             name = id;
         }
@@ -505,7 +538,7 @@ public:
         String badgeCopy = badge.length() > 0 ? badge : String("AO VIVO");
         CameraProfile cam;
         lock();
-        bool found = findProfileLocked(idOrName, cam);
+        bool found = findProfileLocked(idOrName, cam) && isAllowedSnapshotUrl(cam.snapshotUrl);
         if (found) {
             viewActive = true;
             currentEpoch++;
@@ -530,39 +563,6 @@ public:
         return true;
     }
 
-    bool startViewUrl(const String& id,
-                      const String& name,
-                      const String& url,
-                      const String& badge,
-                      const String& caption,
-                      unsigned long timeoutMs) {
-        String cleanUrl = url;
-        cleanUrl.trim();
-        if (cleanUrl.length() == 0) {
-            return startViewByIdOrName(id.length() > 0 ? id : name, badge, caption, timeoutMs);
-        }
-        String cleanName = name.length() > 0 ? name : (id.length() > 0 ? id : String("Camera Wi-Fi"));
-        String cleanBadge = badge.length() > 0 ? badge : String("AO VIVO");
-
-        lock();
-        viewActive = true;
-        currentEpoch++;
-        activeId = id;
-        activeName = cleanName;
-        activeUrl = cleanUrl;
-        activeBadge = cleanBadge;
-        activeCaption = caption;
-        viewUntilMs = millis() + timeoutMs;
-        lastFetchMs = 0;
-        forceFetchNow = true;
-        unlock();
-
-        notifyUserActivity();
-        display.showCameraLoading(cleanName, cleanBadge, caption, timeoutMs);
-        emitCamEvent("VIEW", cleanName, String("Exibindo no visor 296x240 (") + cleanBadge + ")");
-        return true;
-    }
-
     void stopView(bool emitEvent = true) {
         String prevName;
         bool wasActive = false;
@@ -582,14 +582,21 @@ public:
         }
     }
 
-    void handleAlertEvent(const String& id, const String& name, const String& summary, const String& snapshotUrl) {
-        String camName = name.length() > 0 ? name : (id.length() > 0 ? id : String("Camera"));
-        String cleanSummary = summary.length() > 0 ? summary : String("Movimento detectado");
+    bool handleAlertEvent(const String& id, const String& summary) {
+        CameraProfile profile;
+        lock();
+        const bool allowed = sentinelEnabled && findProfileLocked(id, profile) &&
+                             profile.id == id && profile.sentinel &&
+                             isAllowedSnapshotUrl(profile.snapshotUrl);
+        unlock();
+        if (!allowed) return false;
+
+        const String caption = summary.length() > 0 ? summary : String("Movimento detectado");
+        if (!startViewByIdOrName(profile.id, "SENTINELA", caption, CAM_ALERT_TIMEOUT_MS)) return false;
         setRobotEmotion(EMO_SURPRISED);
         sfx.play(SFX_ALERT);
-        startViewUrl(id, camName, snapshotUrl, "SENTINELA", cleanSummary, CAM_ALERT_TIMEOUT_MS);
-        emitCamEvent("SENTINELA", camName, cleanSummary);
-        speakOutLoud(String("Alerta na camera ") + camName + "! " + cleanSummary);
+        emitCamEvent("SENTINELA", profile.name, caption);
+        return true;
     }
 
     void setSentinelEnabled(bool enabled) {

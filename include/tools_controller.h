@@ -1,6 +1,7 @@
 #ifndef CIBORGUE_TOOLS_CONTROLLER_H
 #define CIBORGUE_TOOLS_CONTROLLER_H
 
+#include "timer_schedule.h"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -40,7 +41,7 @@ private:
     CameraManager& cameras;
     MeshManager& mesh;
     FaceEmotion& currentEmotion;
-    RobotTimer& activeTimer;
+    TimerSchedule& timers;
 
     static uint8_t parseRepeatMask(String rep) {
         rep.toLowerCase();
@@ -92,10 +93,10 @@ public:
     ToolsController(LedController& l, DisplayHAL& d, NvsConfigManager& n, MemoryManager& mem,
                     PomodoroManager& pomo, SfxSynth& s, PowerManager& pw, CaptivePortalManager& cp,
                     PersonalityManager& pm, AlarmManager& am, CameraManager& cam, MeshManager& msh,
-                    FaceEmotion& emo, RobotTimer& tmr)
+                    FaceEmotion& emo, TimerSchedule& tmr)
         : led(l), display(d), nvs(n), memory(mem), pomodoro(pomo),
           sfx(s), power(pw), portal(cp), personality(pm), alarms(am), cameras(cam), mesh(msh),
-          currentEmotion(emo), activeTimer(tmr) {}
+          currentEmotion(emo), timers(tmr) {}
 
     void syncTasksToDisplay() const {
         const auto& all = memory.getTasks();
@@ -172,7 +173,7 @@ public:
         return String(buffer);
     }
 
-    String toolDefinirTimer(int segundos, const String& lembrete, const String& acao = "iniciar") {
+    String toolDefinirTimer(int segundos, const String& lembrete, const String& acao = "iniciar", uint32_t* createdId = nullptr) {
         String act = acao;
         act.trim();
         act.toLowerCase();
@@ -181,28 +182,32 @@ public:
             return "Timer cancelado com sucesso.";
         }
         if (segundos > 86400) segundos = 86400;
-        activeTimer.active = true;
-        activeTimer.durationSec = segundos;
-        activeTimer.targetMillis = millis() + ((unsigned long)segundos * 1000UL);
-        activeTimer.label = lembrete.length() > 0 ? lembrete : "Tempo esgotado!";
-        display.syncTimer(true, segundos, segundos, activeTimer.label);
+        const String label = lembrete.length() > 0 ? lembrete : "Tempo esgotado!";
+        const uint32_t now = millis();
+        const uint32_t id = timers.start(now, segundos, label);
+        if (createdId) *createdId = id;
+        if (!id) return "Limite de timers simultaneos atingido.";
+        const RobotTimer next = timers.next(now);
+        const unsigned remaining = next.active && !millisDeadlineReached(now, next.targetMillis)
+            ? (next.targetMillis - now) / 1000U : 0;
+        display.syncTimer(true, remaining, next.durationSec, next.label);
         display.showTimerWidget();
         sfx.play(SFX_WAKE);
-        Serial.printf("EVT:TIMER=%d,%s\n", segundos, activeTimer.label.c_str());
+        Serial.printf("EVT:TIMER=%u,%s\n", remaining, next.label.c_str());
 
         JsonDocument card;
         card["type"]    = "TIMER";
-        card["total_s"] = segundos;
-        card["rem_s"]   = segundos;
-        card["label"]   = activeTimer.label;
+        card["total_s"] = next.durationSec;
+        card["rem_s"]   = remaining;
+        card["label"]   = next.label;
         emitWidgetEvent(card);
 
         if (segundos >= 60) {
             int min = segundos / 60;
             int rem = segundos % 60;
-            return String("Timer configurado para ") + String(min) + " minuto(s) e " + String(rem) + " segundo(s): " + activeTimer.label;
+            return String("Timer configurado para ") + String(min) + " minuto(s) e " + String(rem) + " segundo(s): " + label;
         }
-        return String("Timer configurado para ") + String(segundos) + " segundos: " + activeTimer.label;
+        return String("Timer configurado para ") + String(segundos) + " segundos: " + label;
     }
 
     String toolStatusHardware() {
@@ -301,30 +306,35 @@ public:
         return String(res);
     }
 
-    String toolSalvarMemoria(const String& acao, const String& fato) {
+    String toolSalvarMemoria(const String& acao, const String& fato, bool* ok = nullptr) {
         String act = acao;
         act.toLowerCase();
         if (act == "limpar" || act == "apagar_tudo") {
-            return memory.clearMemories();
+            return memory.clearMemories(ok);
         }
-        return memory.addMemory(fato);
+        return memory.addMemory(fato, ok);
     }
 
-    String toolGerenciarTarefas(const String& acao, const String& titulo, int id) {
+    String toolGerenciarTarefas(const String& acao, const String& titulo, int id, bool* ok = nullptr) {
         String act = acao;
         act.toLowerCase();
         String result;
+        bool applied = false;
         if (act == "adicionar" || act == "criar" || act == "add") {
-            result = memory.addTask(titulo);
+            result = memory.addTask(titulo, &applied);
         } else if (act == "concluir" || act == "completar" || act == "done") {
-            result = memory.completeTask(id, titulo);
+            result = memory.completeTask(id, titulo, &applied);
         } else if (act == "remover" || act == "excluir" || act == "del") {
-            result = memory.removeTask(id);
+            result = memory.removeTask(id, &applied);
         } else if (act == "limpar") {
-            result = memory.clearTasks(false);
+            result = memory.clearTasks(false, &applied);
         } else {
             result = memory.getTasksSummaryText();
+            applied = true;
         }
+
+        if (ok) *ok = applied;
+        if (!applied) return result;
 
         // Atualiza snapshot e dispara Card Full-Screen de Tarefas na tela 296x240
         syncTasksToDisplay();
@@ -603,7 +613,7 @@ public:
         } else if (fnName == "gerenciar_tarefas") {
             String acao = args["acao"] | "listar";
             String titulo = args["titulo"] | "";
-            int id = args["id"] | 1;
+            int id = args["id"] | 0;
             return toolGerenciarTarefas(acao, titulo, id);
         } else if (fnName == "briefing_do_dia") {
             return toolBriefingDoDia();
@@ -630,7 +640,7 @@ public:
             int min  = args["minuto"] | 0;
             String rep = args["repetir"] | "diario";
             String rot = args["rotulo"] | "Despertador";
-            int id = args["id"] | 1;
+            int id = args["id"] | 0;
             return toolGerenciarAlarmes(acao, hora, min, rep, rot, id);
         } else if (fnName == "modo_relogio") {
             String acao = args["acao"] | "ativar";

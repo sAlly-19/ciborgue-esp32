@@ -6,6 +6,9 @@
 #include <ArduinoJson.h>
 #include <esp_system.h>
 #include <vector>
+#include <algorithm>
+#include <limits.h>
+#include "state_storage.h"
 
 struct TodoTaskItem {
     int id;
@@ -15,9 +18,11 @@ struct TodoTaskItem {
 
 class MemoryManager {
 private:
-    Preferences prefs;
+    SemaphoreHandle_t stateMutex = nullptr;
     std::vector<String> memories;
     std::vector<TodoTaskItem> tasks;
+    bool memoriesLoaded = false;
+    bool tasksLoaded = false;
     int nextTaskId = 1;
     String proposedMemory;
     String proposalId;
@@ -49,55 +54,68 @@ private:
                "? Diga confirme a memoria ou cancele a memoria.";
     }
 
-    String resolveProposal(bool keep) {
-        const String fact = proposedMemory;
-        proposedMemory = "";
-        return keep ? addMemory(fact) : String("Proposta de memoria cancelada.");
+    String resolveProposal(bool keep, bool* resolved = nullptr) {
+        bool saved = true;
+        const String reply = keep ? addMemory(proposedMemory, &saved)
+                                  : String("Proposta de memoria cancelada.");
+        if (saved) {
+            proposedMemory = "";
+            proposalId = "";
+        }
+        if (resolved) *resolved = saved;
+        return reply;
     }
 
-    void saveMemoriesToNvs() {
+    static constexpr size_t TaskCapacity = 20;
+
+    bool publishMemories(std::vector<String>& updated) {
+        if (!memoriesLoaded) return false;
         JsonDocument doc;
-        JsonArray arr = doc.to<JsonArray>();
-        for (const auto& m : memories) {
-            arr.add(m);
-        }
-        String out;
-        serializeJson(doc, out);
-        prefs.begin("cib_mem", false);
-        prefs.putString("memories", out);
-        prefs.end();
+        auto facts = doc.to<JsonArray>();
+        for (const auto& fact : updated) facts.add(fact);
+        if (!storeStateJson("cib_mem", "memories", doc)) return false;
+        memories.swap(updated);
         emitMemoriesPacket();
+        return true;
     }
 
-    void saveTasksToNvs() {
+    bool publishTasks(std::vector<TodoTaskItem>& updated, int updatedNextId) {
+        if (!tasksLoaded) return false;
         JsonDocument doc;
-        JsonArray arr = doc.to<JsonArray>();
-        for (const auto& t : tasks) {
-            JsonObject obj = arr.add<JsonObject>();
-            obj["id"] = t.id;
-            obj["title"] = t.title;
-            obj["done"] = t.done;
+        doc["next_id"] = updatedNextId;
+        auto items = doc["items"].to<JsonArray>();
+        for (const auto& task : updated) {
+            JsonObject item = items.add<JsonObject>();
+            item["id"] = task.id;
+            item["title"] = task.title;
+            item["done"] = task.done;
         }
-        String out;
-        serializeJson(doc, out);
-        prefs.begin("cib_mem", false);
-        prefs.putString("tasks", out);
-        prefs.putInt("next_id", nextTaskId);
-        prefs.end();
+        if (!storeStateJson("cib_mem", "tasks", doc)) return false;
+        tasks.swap(updated);
+        nextTaskId = updatedNextId;
         emitTasksPacket();
+        return true;
     }
 
 public:
     void begin() {
-        prefs.begin("cib_mem", true);
-        String memStr = prefs.getString("memories", "[]");
-        String taskStr = prefs.getString("tasks", "[]");
-        nextTaskId = prefs.getInt("next_id", 1);
-        prefs.end();
+        if (!stateMutex) stateMutex = xSemaphoreCreateRecursiveMutex();
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return;
+        Preferences prefs;
+        String memStr = "[]";
+        String taskStr = "[]";
+        if (prefs.begin("cib_mem", true)) {
+            memStr = prefs.getString("memories", "[]");
+            taskStr = prefs.getString("tasks", "[]");
+            nextTaskId = max(1, prefs.getInt("next_id", 1));
+            prefs.end();
+        }
 
         memories.clear();
         JsonDocument mDoc;
         if (!deserializeJson(mDoc, memStr) && mDoc.is<JsonArray>()) {
+            memoriesLoaded = true;
             for (JsonVariant v : mDoc.as<JsonArray>()) {
                 if (v.is<const char*>()) {
                     memories.push_back(v.as<String>());
@@ -107,17 +125,29 @@ public:
 
         tasks.clear();
         JsonDocument tDoc;
-        if (!deserializeJson(tDoc, taskStr) && tDoc.is<JsonArray>()) {
-            for (JsonObject o : tDoc.as<JsonArray>()) {
-                TodoTaskItem item;
-                item.id = o["id"] | nextTaskId++;
-                item.title = o["title"] | "";
-                item.done = o["done"] | false;
-                if (item.title.length() > 0) {
-                    tasks.push_back(item);
-                    if (item.id >= nextTaskId) nextTaskId = item.id + 1;
-                }
+        if (deserializeJson(tDoc, taskStr)) return;
+        const bool currentFormat = tDoc.is<JsonObject>();
+        const JsonArrayConst savedTasks = currentFormat ? tDoc["items"].as<JsonArrayConst>()
+                                                      : tDoc.as<JsonArrayConst>();
+        if (savedTasks.isNull()) return;
+        tasksLoaded = true;
+        if (currentFormat) nextTaskId = max(1, tDoc["next_id"] | 1);
+        // Read stable IDs first so assigning an ID to older records can't collide.
+        for (JsonObjectConst saved : savedTasks) {
+            const int id = saved["id"] | 0;
+            if (id > 0 && id < INT_MAX) nextTaskId = max(nextTaskId, id + 1);
+        }
+        for (JsonObjectConst saved : savedTasks) {
+            const int id = saved["id"] | 0;
+            TodoTaskItem item{id, saved["title"] | "", saved["done"] | false};
+            if (item.title.isEmpty()) continue;
+            bool duplicate = false;
+            for (const auto& task : tasks) duplicate |= task.id == item.id;
+            if (item.id <= 0 || duplicate) {
+                if (nextTaskId == INT_MAX) continue;
+                item.id = nextTaskId++;
             }
+            tasks.push_back(std::move(item));
         }
     }
 
@@ -125,6 +155,8 @@ public:
     // 1. MEMÓRIAS DE LONGO PRAZO (Fatos, Preferências e Notas do Usuário)
     // ========================================================================
     String proposeConversationMemory(String fact) {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Memoria indisponivel.";
         expireProposal();
         if (!validConversationFact(fact)) return "Nao posso guardar essa informacao como memoria.";
         if (proposedMemory.isEmpty()) {
@@ -140,6 +172,8 @@ public:
     }
 
     void appendConversationProposal(JsonDocument& response, const String& reply) {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return;
         expireProposal();
         if (proposedMemory.isEmpty()) {
             response["memory_proposal"] = nullptr;
@@ -151,16 +185,21 @@ public:
     }
 
     bool resolveConversationProposal(const String& id, bool keep, String& reply) {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return false;
         expireProposal();
         if (proposedMemory.isEmpty() || id != proposalId) {
             reply = "Esta proposta expirou ou ja foi resolvida.";
             return false;
         }
-        reply = resolveProposal(keep);
-        return true;
+        bool resolved = false;
+        reply = resolveProposal(keep, &resolved);
+        return resolved;
     }
 
     bool handleConversationMemory(const String& message, String& reply) {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return false;
         expireProposal();
         String command = message;
         command.trim();
@@ -190,124 +229,140 @@ public:
         return false;
     }
 
-    String addMemory(String fact) {
+    String addMemory(String fact, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Memoria indisponivel.";
         fact.trim();
-        if (fact.length() == 0) return "Fato vazio.";
+        if (fact.isEmpty()) return "Fato vazio.";
         for (const auto& existing : memories) {
             if (existing.equalsIgnoreCase(fact)) {
-                return "Eu já tinha essa informação guardada na minha memória Flash: " + fact;
+                if (ok) *ok = true;
+                return "Informacao ja guardada na memoria: " + fact;
             }
         }
-        if (memories.size() >= 15) {
-            memories.erase(memories.begin());
-        }
-        memories.push_back(fact);
-        saveMemoriesToNvs();
-        return "Memória salva permanentemente na Flash NVS do ESP32: " + fact;
+        auto updated = memories;
+        if (updated.size() >= 15) updated.erase(updated.begin());
+        updated.push_back(fact);
+        if (!publishMemories(updated)) return "Falha ao gravar memoria; valores anteriores preservados.";
+        if (ok) *ok = true;
+        return "Memoria salva na Flash NVS: " + fact;
     }
 
-    String removeMemory(int index1Based) {
-        int idx = index1Based - 1;
-        if (idx >= 0 && idx < (int)memories.size()) {
-            String removed = memories[idx];
-            memories.erase(memories.begin() + idx);
-            saveMemoriesToNvs();
-            return "Memória removida: " + removed;
+    String removeMemory(int index1Based, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Memoria indisponivel.";
+        if (index1Based < 1 || static_cast<size_t>(index1Based) > memories.size()) {
+            return "Indice de memoria invalido.";
         }
-        return "Índice de memória inválido.";
+        auto updated = memories;
+        const String removed = updated[index1Based - 1];
+        updated.erase(updated.begin() + index1Based - 1);
+        if (!publishMemories(updated)) return "Falha ao remover memoria na Flash NVS.";
+        if (ok) *ok = true;
+        return "Memoria removida: " + removed;
     }
 
-    String clearMemories() {
+    String clearMemories(bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Memoria indisponivel.";
+        std::vector<String> updated;
+        if (!publishMemories(updated)) return "Falha ao limpar memorias na Flash NVS.";
         proposedMemory = "";
-        memories.clear();
-        saveMemoriesToNvs();
-        return "Todas as memórias de longo prazo na Flash NVS foram apagadas.";
+        proposalId = "";
+        if (ok) *ok = true;
+        return "Memorias apagadas da Flash NVS.";
     }
 
-    void removeMemoryByFact(const String& fact) {
+    String removeMemoryByFact(const String& fact, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Memoria indisponivel.";
         for (size_t i = 0; i < memories.size(); ++i) {
-            if (memories[i] == fact) {
-                removeMemory(i + 1);
-                return;
-            }
+            if (memories[i] == fact) return removeMemory(i + 1, ok);
         }
+        return "Memoria nao encontrada.";
     }
 
-    // ========================================================================
-    // 2. LISTA DE TAREFAS / TO-DO PERSISTENTE NA FLASH NVS
-    // ========================================================================
-    String addTask(String title) {
+    String addTask(String title, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Lista indisponivel.";
         title.trim();
-        if (title.length() == 0) return "Título da tarefa vazio.";
-        if (tasks.size() >= 20) {
-            // Remove a mais antiga concluída se estiver cheio
-            for (auto it = tasks.begin(); it != tasks.end(); ++it) {
-                if (it->done) {
-                    tasks.erase(it);
-                    break;
-                }
-            }
+        if (title.isEmpty()) return "Titulo da tarefa vazio.";
+        if (nextTaskId == INT_MAX) return "Identificadores de tarefa esgotados.";
+        auto updated = tasks;
+        if (updated.size() > TaskCapacity) return "Remova tarefas ate voltar ao limite de 20.";
+        if (updated.size() >= TaskCapacity) {
+            auto done = std::find_if(updated.begin(), updated.end(), [](const TodoTaskItem& task) {
+                return task.done;
+            });
+            if (done == updated.end()) return "Limite de 20 tarefas ativas atingido.";
+            updated.erase(done);
         }
-        TodoTaskItem t;
-        t.id = nextTaskId++;
-        t.title = title;
-        t.done = false;
-        tasks.push_back(t);
-        saveTasksToNvs();
-        return String("Tarefa #") + String(t.id) + " adicionada na Flash NVS: " + title;
+        const int id = nextTaskId;
+        updated.push_back({id, title, false});
+        if (!publishTasks(updated, id + 1)) return "Falha ao gravar tarefa na Flash NVS.";
+        if (ok) *ok = true;
+        return String("Tarefa #") + String(id) + " adicionada: " + title;
     }
 
-    String completeTask(int idOrIndex, const String& titleHint = "") {
-        for (auto& t : tasks) {
-            if (t.id == idOrIndex || (titleHint.length() > 2 && t.title.indexOf(titleHint) != -1)) {
-                t.done = true;
-                saveTasksToNvs();
-                return String("Tarefa concluída com sucesso: ") + t.title;
-            }
+    String completeTask(int id, const String& titleHint = "", bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Lista indisponivel.";
+        auto updated = tasks;
+        TodoTaskItem* selected = nullptr;
+        for (auto& task : updated) {
+            const bool match = id > 0 ? task.id == id : titleHint.length() > 2 && task.title.indexOf(titleHint) >= 0;
+            if (!match) continue;
+            if (selected) return "Mais de uma tarefa coincide; informe um ID valido.";
+            selected = &task;
         }
-        int idx = idOrIndex - 1;
-        if (idx >= 0 && idx < (int)tasks.size()) {
-            tasks[idx].done = true;
-            saveTasksToNvs();
-            return String("Tarefa concluída: ") + tasks[idx].title;
+        if (!selected) return "Tarefa nao encontrada; informe um ID valido.";
+        const String title = selected->title;
+        if (!selected->done) {
+            selected->done = true;
+            if (!publishTasks(updated, nextTaskId)) return "Falha ao concluir tarefa na Flash NVS.";
         }
-        return "Não encontrei essa tarefa na lista.";
+        if (ok) *ok = true;
+        return "Tarefa concluida: " + title;
     }
 
-    String removeTask(int idOrIndex) {
-        for (auto it = tasks.begin(); it != tasks.end(); ++it) {
-            if (it->id == idOrIndex) {
-                String name = it->title;
-                tasks.erase(it);
-                saveTasksToNvs();
-                return "Tarefa removida: " + name;
-            }
-        }
-        int idx = idOrIndex - 1;
-        if (idx >= 0 && idx < (int)tasks.size()) {
-            String name = tasks[idx].title;
-            tasks.erase(tasks.begin() + idx);
-            saveTasksToNvs();
-            return "Tarefa removida: " + name;
-        }
-        return "Tarefa não localizada para remoção.";
+    String removeTask(int id, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Lista indisponivel.";
+        auto updated = tasks;
+        const auto selected = std::find_if(updated.begin(), updated.end(), [id](const TodoTaskItem& task) {
+            return task.id == id;
+        });
+        if (selected == updated.end()) return "Tarefa nao encontrada; informe um ID valido.";
+        const String title = selected->title;
+        updated.erase(selected);
+        if (!publishTasks(updated, nextTaskId)) return "Falha ao remover tarefa na Flash NVS.";
+        if (ok) *ok = true;
+        return "Tarefa removida: " + title;
     }
 
-    String clearTasks(bool onlyCompleted = false) {
-        if (!onlyCompleted) {
-            tasks.clear();
-            saveTasksToNvs();
-            return "Lista de tarefas limpa na Flash NVS.";
+    String clearTasks(bool onlyCompleted = false, bool* ok = nullptr) {
+        if (ok) *ok = false;
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "Lista indisponivel.";
+        std::vector<TodoTaskItem> updated;
+        if (onlyCompleted) {
+            for (const auto& task : tasks) if (!task.done) updated.push_back(task);
         }
-        for (auto it = tasks.begin(); it != tasks.end();) {
-            if (it->done) it = tasks.erase(it);
-            else ++it;
-        }
-        saveTasksToNvs();
-        return "Tarefas concluídas removidas.";
+        if (!publishTasks(updated, nextTaskId)) return "Falha ao limpar tarefas na Flash NVS.";
+        if (ok) *ok = true;
+        return onlyCompleted ? "Tarefas concluidas removidas." : "Lista de tarefas limpa na Flash NVS.";
     }
 
     String getTasksSummaryText() const {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "";
         if (tasks.empty()) return "Você não tem nenhuma tarefa cadastrada na lista no momento.";
         String pending = "";
         int pendCount = 0;
@@ -329,6 +384,8 @@ public:
 
     // Bloco compacto injetado automaticamente no System Prompt do Gemini em toda conversa
     String buildContextForGemini() const {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "";
         String ctx = "";
         if (!memories.empty()) {
             JsonDocument facts;
@@ -350,6 +407,8 @@ public:
     }
 
     String getMemoriesJson() const {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "[]";
         JsonDocument doc;
         JsonArray arr = doc.to<JsonArray>();
         for (const auto& m : memories) arr.add(m);
@@ -359,6 +418,8 @@ public:
     }
 
     String getTasksJson() const {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return "[]";
         JsonDocument doc;
         JsonArray arr = doc.to<JsonArray>();
         for (const auto& t : tasks) {
@@ -372,7 +433,9 @@ public:
         return out;
     }
 
-    const std::vector<TodoTaskItem>& getTasks() const {
+    std::vector<TodoTaskItem> getTasks() const {
+        StateStorageGuard lock(stateMutex);
+        if (!lock) return {};
         return tasks;
     }
 

@@ -1,6 +1,7 @@
 #ifndef CIBORGUE_POMODORO_MANAGER_H
 #define CIBORGUE_POMODORO_MANAGER_H
 
+#include "millis_deadline.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include "robot_types.h"
@@ -44,8 +45,9 @@ public:
     String getGoal() const { return goalLabel; }
 
     int getRemainingSec() const {
-        if (phase == POMO_INACTIVE || targetMillis <= millis()) return 0;
-        return (int)((targetMillis - millis()) / 1000UL);
+        const uint32_t now = millis();
+        if (phase == POMO_INACTIVE || millisDeadlineReached(now, targetMillis)) return 0;
+        return (int)((targetMillis - now) / 1000UL);
     }
 
     int getTotalPhaseSec() const {
@@ -115,7 +117,7 @@ public:
             emitStatusPacket(false);
         }
 
-        if (now >= targetMillis) {
+        if (millisDeadlineReached(now, targetMillis)) {
             if (phase == POMO_FOCUS) {
                 // Concluiu o Foco -> Entra na Pausa Comemorando!
                 phase = POMO_BREAK;

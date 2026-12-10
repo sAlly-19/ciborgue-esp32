@@ -95,6 +95,7 @@ enum LedEffectMode {
 
 struct RobotTimer {
     bool active = false;
+    uint32_t id = 0;
     unsigned long targetMillis = 0;
     unsigned long durationSec = 0;
     String label = "";
@@ -288,7 +289,7 @@ enum DisplayWidgetType {
 };
 
 struct AlarmItem {
-    uint8_t id = 0;
+    uint32_t id = 0;
     uint8_t hour = 7;
     uint8_t minute = 0;
     uint8_t daysMask = 0x7F; // bit 0=Dom .. bit 6=Sab; 0 = alarme único

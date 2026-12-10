@@ -2,8 +2,9 @@
 #define CIBORGUE_GEMINI_LIVE_CLIENT_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include "gemini_tls.h"
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -30,12 +31,15 @@ struct PsramJsonAllocator : ArduinoJson::Allocator {
 
 class GeminiLiveClient {
 private:
-    WiFiClientSecure tlsClient;
+    GeminiTlsClient tlsClient;
     bool connected = false;
+    bool authenticationRejected = false;
 
     uint8_t* rxBuf = nullptr;
     size_t rxCap = 0;
     size_t rxPos = 0;
+    bool fragmentedMessage = false;
+    static constexpr size_t MaxRxBytes = 524288U;
 
     uint8_t* txBuf = nullptr;
     size_t txCap = 0;
@@ -74,9 +78,9 @@ private:
 
     bool ensureRxCapacity(size_t needed) {
         if (needed + 1U <= rxCap) return true;
-        if (needed + 1U > 524288U) return false;
+        if (needed + 1U > MaxRxBytes) return false;
         size_t newCap = max(rxCap * 2U, needed + 4096U);
-        if (newCap > 524288U) newCap = 524288U;
+        if (newCap > MaxRxBytes) newCap = MaxRxBytes;
         uint8_t* grown = static_cast<uint8_t*>(psRealloc(rxBuf, newCap));
         if (!grown) return false;
         rxBuf = grown;
@@ -187,30 +191,41 @@ public:
         return connected;
     }
 
-    void disconnect() {
+    void disconnect(bool graceful = true) {
         if (connected) {
-            uint8_t empty = 0;
             connected = false;
-            if (tlsClient.connected()) {
+            if (graceful && tlsClient.connected()) {
                 uint8_t frame[6] = {0x88, 0x80, 0x12, 0x34, 0x56, 0x78};
                 tlsClient.write(frame, 6);
             }
-            (void)empty;
         }
         tlsClient.stop();
         rxPos = 0;
+        fragmentedMessage = false;
     }
 
-    bool connect(const String& apiKey, const String& systemPrompt, const String& voiceName, ToolsController& tools) {
-        disconnect();
-        if (!ensureBuffers() || apiKey.length() < 10) return false;
+    bool wasAuthenticationRejected() const { return authenticationRejected; }
 
-        tlsClient.setInsecure();
-        tlsClient.setTimeout(6);
+    bool connect(const String& apiKey, const String& systemPrompt, const String& voiceName, ToolsController& tools,
+                 const std::atomic<bool>* canceled = nullptr, bool allowTools = true) {
+        disconnect();
+        authenticationRejected = apiKey.length() < 10;
+        if (authenticationRejected || !ensureBuffers()) return false;
+
+        if (!GeminiTlsClient::clockReady()) {
+            Serial.println("EVT:LOG=[Live] Aguardando sincronizacao do relogio para TLS.");
+            return false;
+        }
+        tlsClient.setTimeout(4);
+        tlsClient.setHandshakeTimeout(4);
         const char* host = "generativelanguage.googleapis.com";
-        if (!tlsClient.connect(host, 443)) {
+        if (!tlsClient.connect(host, 443, 4000)) {
             Serial.println("EVT:LOG=[Live] Falha ao abrir TLS em generativelanguage.googleapis.com:443.");
             tlsClient.stop();
+            return false;
+        }
+        if (canceled && canceled->load()) {
+            disconnect();
             return false;
         }
         tlsClient.setNoDelay(true);
@@ -241,8 +256,8 @@ public:
         unsigned long hsStart = millis();
         String headerAcc = "";
         bool gotHeaders = false;
-        while ((millis() - hsStart) < 4000UL) {
-            while (tlsClient.available() > 0) {
+        while ((millis() - hsStart) < 4000UL && !(canceled && canceled->load())) {
+            while (tlsClient.available() > 0 && !(canceled && canceled->load())) {
                 char ch = (char)tlsClient.read();
                 headerAcc += ch;
                 if (statusLine.length() == 0 && ch == '\n') {
@@ -259,9 +274,11 @@ public:
             delay(2);
         }
 
-        if (!gotHeaders || statusLine.indexOf("101") < 0) {
-            statusLine.trim();
-            Serial.printf("EVT:LOG=[Live] Handshake WebSocket falhou: %s\n", statusLine.c_str());
+        const int statusStart = statusLine.indexOf(' ');
+        const int status = statusStart >= 0 ? statusLine.substring(statusStart + 1).toInt() : 0;
+        if (!gotHeaders || status != 101) {
+            authenticationRejected = status == 401 || status == 403;
+            Serial.printf("EVT:LOG=[Live] Handshake WebSocket falhou: HTTP %d\n", status);
             tlsClient.stop();
             return false;
         }
@@ -288,8 +305,10 @@ public:
         aad["prefixPaddingMs"] = 200;
         aad["silenceDurationMs"] = 950;
         setup["systemInstruction"]["parts"][0]["text"] = systemPrompt;
-        JsonArray toolsArr = setup["tools"].to<JsonArray>();
-        tools.populateToolsSchema(toolsArr);
+        if (allowTools) {
+            JsonArray toolsArr = setup["tools"].to<JsonArray>();
+            tools.populateToolsSchema(toolsArr);
+        }
 
         size_t setupLen = measureJson(setupDoc);
         if (setupLen + 4U > txCap) {
@@ -309,7 +328,7 @@ public:
         }
 
         unsigned long setupStart = millis();
-        while ((millis() - setupStart) < 5000UL) {
+        while ((millis() - setupStart) < 5000UL && !(canceled && canceled->load())) {
             char* msg = nullptr;
             size_t msgLen = 0;
             int rc = pollMessage(msg, msgLen);
@@ -405,7 +424,16 @@ public:
             bool fin = (hdr[0] & 0x80U) != 0;
             uint8_t opcode = hdr[0] & 0x0FU;
             bool masked = (hdr[1] & 0x80U) != 0;
-            uint64_t payloadLen = hdr[1] & 0x7FU;
+            const uint8_t lengthCode = hdr[1] & 0x7FU;
+            uint64_t payloadLen = lengthCode;
+            const bool control = opcode == 0x8 || opcode == 0x9 || opcode == 0xA;
+            const bool data = opcode == 0x0 || opcode == 0x1 || opcode == 0x2;
+            if ((hdr[0] & 0x70U) != 0 || masked || (!control && !data) ||
+                (control && (!fin || lengthCode > 125)) ||
+                (data && ((opcode == 0x0) != fragmentedMessage))) {
+                disconnect(false);
+                return -1;
+            }
 
             if (payloadLen == 126) {
                 uint8_t ext[2];
@@ -426,19 +454,19 @@ public:
                 }
             }
 
-            uint8_t mask[4] = {0, 0, 0, 0};
-            if (masked && !readExact(mask, 4, 1500)) {
-                disconnect();
+            if ((lengthCode == 126 && payloadLen < 126U) ||
+                (lengthCode == 127 && payloadLen < 65536U) ||
+                (data && payloadLen > MaxRxBytes - 1U - rxPos) ||
+                (opcode == 0x8 && payloadLen == 1U)) {
+                disconnect(false);
                 return -1;
             }
 
             if (opcode == 0x8) { // Close
-                if (payloadLen > 0 && payloadLen <= 256) {
-                    uint8_t closeBuf[260];
-                    if (readExact(closeBuf, (size_t)payloadLen, 1000) && payloadLen > 2) {
-                        closeBuf[payloadLen] = '\0';
-                        Serial.printf("EVT:LOG=[Live] WS Close: %s\n", reinterpret_cast<const char*>(closeBuf + 2));
-                    }
+                uint8_t closeBuf[125];
+                if (payloadLen >= 2 && readExact(closeBuf, static_cast<size_t>(payloadLen), 1000)) {
+                    const unsigned code = (unsigned(closeBuf[0]) << 8) | closeBuf[1];
+                    Serial.printf("EVT:LOG=[Live] WS Close code=%u\n", code);
                 }
                 disconnect();
                 return -1;
@@ -481,12 +509,8 @@ public:
                 disconnect();
                 return -1;
             }
-            if (masked) {
-                for (size_t i = 0; i < (size_t)payloadLen; ++i) {
-                    rxBuf[rxPos + i] ^= mask[i & 3U];
-                }
-            }
-            rxPos += (size_t)payloadLen;
+            rxPos += static_cast<size_t>(payloadLen);
+            fragmentedMessage = !fin;
 
             if (fin) {
                 rxBuf[rxPos] = '\0';
@@ -495,6 +519,7 @@ public:
                 rxPos = 0;
                 return 1;
             }
+            if (tlsClient.available() < 2) return 0;
         }
     }
 };

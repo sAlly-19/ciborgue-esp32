@@ -2,6 +2,7 @@
 #define CIBORGUE_AUDIO_HAL_H
 
 #include <Arduino.h>
+#include <atomic>
 #include <math.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -13,6 +14,8 @@
 
 class AudioHAL {
 private:
+    static constexpr int TxDmaBuffers = 10;
+    static constexpr size_t TxDmaFrames = 256;
     bool txReady = false;
     bool rxReady = false;
     SemaphoreHandle_t txMux = nullptr;
@@ -65,8 +68,8 @@ public:
             .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
             .communication_format = I2S_COMM_FORMAT_STAND_I2S,
             .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-            .dma_buf_count = 10,
-            .dma_buf_len = 256,
+            .dma_buf_count = TxDmaBuffers,
+            .dma_buf_len = TxDmaFrames,
             .use_apll = false,
             .tx_desc_auto_clear = true,
             .fixed_mclk = 0
@@ -165,7 +168,7 @@ public:
                 &bytesWritten,
                 pdMS_TO_TICKS(150)
             );
-            if (err != ESP_OK) return false;
+            if (err != ESP_OK || bytesWritten != n * 2U * sizeof(int16_t)) return false;
             offset += n;
         }
         return true;
@@ -174,6 +177,20 @@ public:
         (void)sampleCount;
         return true;
 #endif
+    }
+
+    bool drainVoiceTx(const std::atomic<bool>& canceled) {
+#if ENABLE_PHYSICAL_AUDIO
+        // Filling a full DMA ring with silence forces the driver to recycle
+        // the descriptor containing the last speech frame before returning.
+        const int16_t silence[TxDmaFrames] = {};
+        for (int block = 0; block < TxDmaBuffers; ++block) {
+            if (canceled.load() || !writePcm(silence, TxDmaFrames)) return false;
+        }
+#else
+        (void)canceled;
+#endif
+        return true;
     }
 
     void clearTxDma() {

@@ -9,6 +9,7 @@ import serial
 import serial.tools.list_ports
 
 from app.config import PROJECT_ROOT
+from app.lan_tls import PinnedLanSession, is_sha256_fingerprint
 from app.secure_store import SecureLocalStore
 from app.signals import BridgeSignals
 
@@ -78,7 +79,7 @@ def discover_all_esp32_wifi(timeout: float = 1.2) -> list[dict]:
                         parsed = json.loads(txt)
                         if isinstance(parsed, dict):
                             info.update(parsed)
-                            info["ip"] = parsed.get("ip") or sender[0]
+                            info["ip"] = sender[0]
                     except Exception:
                         pass
                 found[info["ip"]] = info
@@ -118,8 +119,14 @@ class SerialBridgeManager:
         self._logged_401 = False
         self.device_token = ""
         saved_token = self.secure_store.get_device_token() or os.getenv("CIBORGUE_DEVICE_TOKEN", "").strip()
-        if saved_token:
-            self.set_device_token(saved_token, persist=False)
+        self.lan_fingerprint, lan_token = self.secure_store.get_lan_pairing()
+        if is_sha256_fingerprint(self.lan_fingerprint) and lan_token:
+            self.http_session = PinnedLanSession(self.lan_fingerprint, lan_token)
+            self.device_token = lan_token
+        else:
+            self.lan_fingerprint = ""
+            if saved_token:
+                self.set_device_token(saved_token, persist=False)
         self.lock = threading.Lock()
         self.lipsync_lock = threading.Lock()
         self.latest_lipsync = None
@@ -193,6 +200,28 @@ class SerialBridgeManager:
         if self.wifi_ip:
             threading.Thread(target=self._send_wifi_cmd_async, args=(self.wifi_ip, cmd), daemon=True).start()
 
+    def _find_authenticated_peer(self, peers):
+        for peer in peers:
+            if (peer.get("scheme") == "https") != bool(self.lan_fingerprint):
+                continue
+            ip = peer["ip"]
+            try:
+                with self.http_lock:
+                    response = self.http_session.get(
+                        f"{self._api_base(ip)}/api/status", timeout=2.5
+                    )
+                if response.status_code == 200:
+                    status = response.json()
+                    if isinstance(status, dict) and status.get("ok") is True:
+                        return ip, status
+            except (requests.RequestException, ValueError):
+                continue
+        return None
+
+    def _api_base(self, ip: str) -> str:
+        scheme = "https" if self.lan_fingerprint else "http"
+        return f"{scheme}://{ip}"
+
     def post_api(self, path: str, payload: dict, target_ip: str | None = None, timeout: float = 4.0) -> dict | None:
         """Envia requisicao POST JSON para o endpoint HTTP do ESP32 ativo ou alvo informado."""
         ip = (target_ip or self.wifi_ip or self.device_wifi_ip or "").strip()
@@ -201,7 +230,7 @@ class SerialBridgeManager:
         clean_path = path if path.startswith("/") else f"/{path}"
         try:
             with self.http_lock:
-                r = self.http_session.post(f"http://{ip}{clean_path}", json=payload, timeout=timeout)
+                r = self.http_session.post(f"{self._api_base(ip)}{clean_path}", json=payload, timeout=timeout)
             if r.status_code == 200:
                 return r.json()
         except Exception as e:
@@ -210,7 +239,7 @@ class SerialBridgeManager:
 
     def set_device_token(self, token: str, persist: bool = True):
         clean = (token or "").strip()
-        if not clean:
+        if not clean or self.lan_fingerprint:
             return
         self.device_token = clean
         self._logged_401 = False
@@ -241,7 +270,7 @@ class SerialBridgeManager:
         return None
 
     def _send_wifi_cmd_async(self, ip: str, cmd: str):
-        base_url = f"http://{ip}"
+        base_url = self._api_base(ip)
         try:
             if cmd.startswith("MIC:"):
                 pergunta = cmd[4:].strip()
@@ -314,7 +343,7 @@ class SerialBridgeManager:
             def _post_cfg():
                 try:
                     self.http_session.post(
-                        f"http://{self.wifi_ip}/api/config",
+                        f"{self._api_base(self.wifi_ip)}/api/config",
                         json={
                             "wifi_ssid": ssid,
                             "wifi_password": pw,
@@ -329,7 +358,7 @@ class SerialBridgeManager:
 
     def _sync_wifi_tasks_and_memories(self, ip: str):
         try:
-            rt = self.http_session.get(f"http://{ip}/api/tasks", timeout=3)
+            rt = self.http_session.get(f"{self._api_base(ip)}/api/tasks", timeout=3)
             if rt.status_code == 200:
                 tasks = rt.json()
                 if isinstance(tasks, list):
@@ -337,7 +366,7 @@ class SerialBridgeManager:
                     self._save_local_mirror()
                     self.signals.tasks_updated.emit(tasks)
 
-            rm = self.http_session.get(f"http://{ip}/api/memories", timeout=3)
+            rm = self.http_session.get(f"{self._api_base(ip)}/api/memories", timeout=3)
             if rm.status_code == 200:
                 mems = rm.json()
                 if isinstance(mems, list):
@@ -345,7 +374,7 @@ class SerialBridgeManager:
                     self._save_local_mirror()
                     self.signals.memories_updated.emit(mems)
 
-            ra = self.http_session.get(f"http://{ip}/api/alarms", timeout=3)
+            ra = self.http_session.get(f"{self._api_base(ip)}/api/alarms", timeout=3)
             if ra.status_code == 200:
                 alarms = ra.json()
                 if isinstance(alarms, list):
@@ -353,7 +382,7 @@ class SerialBridgeManager:
                     self._save_local_mirror()
                     self.signals.alarms_updated.emit(alarms)
 
-            rp = self.http_session.get(f"http://{ip}/api/personality", timeout=3)
+            rp = self.http_session.get(f"{self._api_base(ip)}/api/personality", timeout=3)
             if rp.status_code == 200:
                 pet = rp.json()
                 if isinstance(pet, dict):
@@ -433,18 +462,9 @@ class SerialBridgeManager:
                         time.sleep(0.4)
                         self.send_cmd("PING")
                         time.sleep(0.08)
-                        self.send_cmd("CMD:GET_TOKEN")
-
-                        if not self.provisioned_once:
-                            self.provisioned_once = True
-                            key = os.getenv("GEMINI_API_KEY", "").strip()
-                            city = os.getenv("DEFAULT_CITY", "Sao Paulo").strip()
-                            if key and key != "sua_chave_gemini_aqui":
-                                self.send_cmd(f"CFG:KEY={key}")
-                                time.sleep(0.1)
-                            if city:
-                                self.send_cmd(f"CFG:CITY={city}")
-                                time.sleep(0.1)
+                        self.send_cmd("CMD:GET_TLS_FINGERPRINT")
+                        if not self.lan_fingerprint:
+                            self.send_cmd("CMD:GET_TOKEN")
                     except Exception:
                         self.ser = None
 
@@ -470,25 +490,26 @@ class SerialBridgeManager:
 
             # 2. Prioridade 2: Sem cabo USB -> Conecta automaticamente ao ESP32-S3 via Rede Wi-Fi!
             if not self.wifi_ip:
-                found = discover_esp32_wifi_ip(timeout=1.0)
-                if found:
-                    self.wifi_ip = found
-                    self.last_wifi_reply = None
-                    self._logged_401 = False
-                    self.signals.serial_status.emit(True, f"Wi-Fi {found} (Sem Fio)")
-                    self.signals.log_message.emit(
-                        f"<b>[Wi-Fi] ESP32-S3 encontrado ({found}).</b> Operando sem fio e sincronizado."
-                    )
-                    self._sync_wifi_tasks_and_memories(found)
-                else:
-                    self.signals.serial_status.emit(False, "Procurando USB ou Wi-Fi (UDP 4210)...")
+                peers = discover_all_esp32_wifi(timeout=1.0)
+                authenticated = self._find_authenticated_peer(peers)
+                if authenticated is None:
+                    notice = "Procurando USB ou Wi-Fi (UDP 4210)..."
+                    if peers:
+                        notice = "Ciborgue encontrado. Confira o pareamento USB."
+                    self.signals.serial_status.emit(False, notice)
                     time.sleep(1.5)
                     continue
+                self.wifi_ip, initial_status = authenticated
+                self.last_wifi_reply = None
+                self._logged_401 = False
+                self.signals.serial_status.emit(True, f"Wi-Fi {self.wifi_ip} (Sem Fio)")
+                self._apply_wifi_status_dict(initial_status, speak_on_new_reply=True)
+                continue
 
             # Polling leve via Wi-Fi a cada 0.85s (sem acordar o robo do Sono Conectado)
             try:
                 with self.http_lock:
-                    r = self.http_session.get(f"http://{self.wifi_ip}/api/status", timeout=2.5)
+                    r = self.http_session.get(f"{self._api_base(self.wifi_ip)}/api/status", timeout=2.5)
                 if r.status_code == 200:
                     if self._logged_401:
                         self._logged_401 = False
@@ -531,6 +552,26 @@ class SerialBridgeManager:
             parts = line.split("=", 1)[1].split(",")
             if len(parts) >= 4:
                 self.signals.led_changed.emit(int(parts[0]), int(parts[1]), int(parts[2]), parts[3])
+        elif line.startswith("EVT:LAN_PAIR="):
+            fingerprint, sep, token = line.split("=", 1)[1].partition(",")
+            if not sep or not is_sha256_fingerprint(fingerprint) or not token:
+                return
+            if self.lan_fingerprint and self.lan_fingerprint != fingerprint:
+                self.signals.log_message.emit("[Seguranca] A identidade TLS diverge do pareamento salvo.")
+                return
+            if self.lan_fingerprint == fingerprint and self.device_token == token:
+                return
+            with self.http_lock:
+                try:
+                    self.secure_store.set_lan_pairing(fingerprint, token)
+                except Exception:
+                    self.signals.log_message.emit("[Seguranca] Falha ao persistir o pareamento.")
+                    return
+                self.http_session.close()
+                self.http_session = PinnedLanSession(fingerprint, token)
+                self.lan_fingerprint = fingerprint
+                self.device_token = token
+            self.signals.log_message.emit("[Seguranca] Identidade HTTPS pareada via USB.")
         elif line.startswith("EVT:DEVICE_TOKEN="):
             tok = line.split("=", 1)[1].strip()
             if tok:

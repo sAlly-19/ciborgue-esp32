@@ -159,6 +159,22 @@ class SecureLocalStore:
     def get_device_token(self) -> str:
         return self._unprotect_safe(str(self.load().get("device_token_enc", "") or ""))
 
+    def get_lan_pairing(self) -> tuple[str, str]:
+        encrypted = str(self.load().get("lan_pairing_enc", "") or "")
+        try:
+            pair = json.loads(self._unprotect_safe(encrypted))
+            return str(pair["fingerprint"]), str(pair["token"])
+        except (ValueError, TypeError, KeyError):
+            return "", ""
+
+    def set_lan_pairing(self, fingerprint: str, token: str):
+        data = self.load()
+        data["lan_pairing_enc"] = self._protect_safe(
+            json.dumps({"fingerprint": fingerprint, "token": token})
+        )
+        data.pop("device_token_enc", None)
+        self.save(data)
+
     def set_device_token(self, token: str):
         clean = (token or "").strip()
         if not clean:

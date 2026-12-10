@@ -43,6 +43,7 @@ struct AiJobRecord {
 class AiJobQueue {
 private:
     static constexpr size_t MAX_SLOTS = 4;
+    static constexpr unsigned long ResultRetentionMs = 30000UL;
 
     GeminiBrain& brain;
     DisplayHAL& display;
@@ -53,7 +54,6 @@ private:
     FaceEmotion& currentEmotion;
 
     AiJobRecord slots[MAX_SLOTS];
-    size_t nextSlotIdx = 0;
     uint32_t nextJobId = 1;
     SemaphoreHandle_t mux = nullptr;
     QueueHandle_t workQueue = nullptr;
@@ -73,6 +73,18 @@ private:
         return -1;
     }
 
+    static bool resultExpired(const AiJobRecord& job, unsigned long now) {
+        return (job.status == AI_JOB_DONE || job.status == AI_JOB_ERROR) &&
+               now - job.finishedAtMs >= ResultRetentionMs;
+    }
+
+    size_t findAvailableSlotLocked(unsigned long now) const {
+        for (size_t i = 0; i < MAX_SLOTS; ++i) {
+            if (slots[i].status == AI_JOB_EMPTY || resultExpired(slots[i], now)) return i;
+        }
+        return MAX_SLOTS;
+    }
+
     void workerLoop() {
         uint32_t jobId = 0;
         while (true) {
@@ -90,7 +102,17 @@ private:
                 }
                 xSemaphoreGive(mux);
             }
-            if (prompt.length() == 0) continue;
+            if (prompt.isEmpty()) {
+                xSemaphoreTake(mux, portMAX_DELAY);
+                const int slot = findSlotLocked(jobId);
+                if (slot >= 0) {
+                    slots[slot].status = AI_JOB_ERROR;
+                    slots[slot].error = "Nao foi possivel carregar o pedido.";
+                    slots[slot].finishedAtMs = millis();
+                }
+                xSemaphoreGive(mux);
+                continue;
+            }
 
             if (display.isDeskClockActive()) {
                 display.setDeskClock(false);
@@ -140,41 +162,40 @@ public:
         if (!mux) mux = xSemaphoreCreateMutex();
         if (!workQueue) workQueue = xQueueCreate(MAX_SLOTS, sizeof(uint32_t));
         if (mux && workQueue && !workerHandle) {
-            xTaskCreatePinnedToCore(workerEntry, "AiWorkerTask", 10240, this, 2, &workerHandle, 1);
-            serialWriteLine("EVT:LOG=[AI] Fila assincrona AiWorkerTask ativa (deadline=12s).");
+            if (xTaskCreatePinnedToCore(workerEntry, "AiWorkerTask", 10240, this, 2,
+                                       &workerHandle, 1) == pdPASS) {
+                serialWriteLine("EVT:LOG=[AI] Fila assincrona AiWorkerTask ativa (deadline=12s).");
+            }
         }
+        if (!workerHandle) serialWriteLine("EVT:LOG=[AI] Fila assincrona indisponivel.");
     }
 
     uint32_t enqueue(const String& prompt, const String& source) {
-        if (!mux || !workQueue || prompt.length() == 0) return 0;
-        uint32_t assignedId = 0;
-        if (xSemaphoreTake(mux, pdMS_TO_TICKS(200)) == pdTRUE) {
-            size_t slot = nextSlotIdx;
-            nextSlotIdx = (nextSlotIdx + 1U) % MAX_SLOTS;
-            assignedId = nextJobId++;
-            if (nextJobId == 0) nextJobId = 1;
-            slots[slot].id = assignedId;
-            slots[slot].status = AI_JOB_PENDING;
-            slots[slot].source = source;
-            slots[slot].prompt = prompt;
-            slots[slot].reply = "";
-            slots[slot].error = "";
-            slots[slot].createdAtMs = millis();
-            slots[slot].finishedAtMs = 0;
+        if (!mux || !workQueue || !workerHandle || prompt.isEmpty()) return 0;
+
+        AiJobRecord candidate;
+        if (!candidate.prompt.concat(prompt) || !candidate.source.concat(source)) return 0;
+        const unsigned long now = millis();
+        if (xSemaphoreTake(mux, pdMS_TO_TICKS(200)) != pdTRUE) return 0;
+        const size_t slot = findAvailableSlotLocked(now);
+        if (slot == MAX_SLOTS) {
             xSemaphoreGive(mux);
-        }
-        if (assignedId == 0) return 0;
-        if (xQueueSend(workQueue, &assignedId, 0) != pdPASS) {
-            if (xSemaphoreTake(mux, pdMS_TO_TICKS(100)) == pdTRUE) {
-                int idx = findSlotLocked(assignedId);
-                if (idx >= 0) {
-                    slots[idx].status = AI_JOB_ERROR;
-                    slots[idx].error = "Fila de IA cheia.";
-                }
-                xSemaphoreGive(mux);
-            }
             return 0;
         }
+
+        do {
+            candidate.id = nextJobId++;
+        } while (!candidate.id || findSlotLocked(candidate.id) >= 0);
+        candidate.status = AI_JOB_PENDING;
+        candidate.createdAtMs = now;
+        const uint32_t assignedId = candidate.id;
+        if (xQueueSend(workQueue, &assignedId, 0) != pdPASS) {
+            xSemaphoreGive(mux);
+            return 0;
+        }
+        // The worker reads under the same mutex, after publication below.
+        slots[slot] = std::move(candidate);
+        xSemaphoreGive(mux);
         return assignedId;
     }
 
@@ -184,7 +205,7 @@ public:
         bool found = false;
         if (xSemaphoreTake(mux, pdMS_TO_TICKS(200)) == pdTRUE) {
             int idx = findSlotLocked(id);
-            if (idx >= 0) {
+            if (idx >= 0 && !resultExpired(slots[idx], millis())) {
                 snap = slots[idx];
                 found = true;
             }

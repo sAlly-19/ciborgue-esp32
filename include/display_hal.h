@@ -333,6 +333,10 @@ private:
         if (stateMux) xSemaphoreGive(stateMux);
     }
 
+    uint8_t currentRotation = 0;
+    uint8_t currentBrightness = TFT_AWAKE_BRIGHTNESS;
+    bool currentInversion = false;
+
 #if ENABLE_PHYSICAL_DISPLAY
     LGFX_Sprite canvas;
     LGFX_Sprite camSprite;
@@ -366,9 +370,6 @@ private:
     float gazeX = 0, gazeY = 0, gazeTilt = 0, gazeSquint = 0;
     float targetGazeX = 0, targetGazeY = 0, targetTilt = 0, targetSquint = 0;
     SemaphoreHandle_t tftMux = nullptr;
-    uint8_t currentRotation = 0;
-    uint8_t currentBrightness = TFT_AWAKE_BRIGHTNESS;
-    bool currentInversion = false;
     static constexpr uint8_t backlightChannel = 7;
     static constexpr uint8_t bgrBit = 0x08;
     static constexpr uint32_t commandSpiHz = 4000000;
@@ -1762,8 +1763,8 @@ public:
     bool isInverted() const { return currentInversion; }
 
     void setBrightness(uint8_t level) {
-#if ENABLE_PHYSICAL_DISPLAY
         currentBrightness = level;
+#if ENABLE_PHYSICAL_DISPLAY
         if (level == 255) {
             if (backlightPwmAttached) {
                 ledcDetachPin(PIN_TFT_BLK);
@@ -1778,8 +1779,6 @@ public:
                 backlightPwmAttached = true;
             }
         }
-#else
-        (void)level;
 #endif
     }
 
@@ -1792,7 +1791,7 @@ public:
         writeRotation(PIN_TFT_DC, PIN_TFT_CS, SPI_MODE0);
         xSemaphoreGive(tftMux);
 #else
-        (void)rot;
+        currentRotation = rot & 3;
 #endif
     }
 
@@ -1804,7 +1803,7 @@ public:
         currentInversion = inv;
         xSemaphoreGive(tftMux);
 #else
-        (void)inv;
+        currentInversion = inv;
 #endif
     }
 

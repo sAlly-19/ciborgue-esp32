@@ -248,17 +248,12 @@ private:
             : "<span class=\"b\">Key: Pendente</span>";
         html += "</div>";
 
-        html += "<div style=\"margin-bottom:10px;padding:10px;border-radius:10px;background:#09101c;border:1px solid #1e293b;font-size:12px;word-break:break-all\">";
-        html += "<b>Token API (Bearer):</b> <code>" + htmlEscape(nvs.getDeviceToken()) + "</code><br>";
-        html += "<b>Senha AP WPA2:</b> <code>" + htmlEscape(nvs.getApPassword()) + "</code>";
-        html += "</div>";
-
         html += "<button type=\"button\" id=\"sb\" class=\"btn sec\" onclick=\"sw()\">Escanear Redes Wi-Fi</button>";
         html += "<div id=\"nl\" class=\"nl\" style=\"display:none\"></div>";
 
         html += "<form method=\"POST\" action=\"/save\">";
         html += "<label for=\"ssid\">Rede Wi-Fi (2.4 GHz)</label>";
-        html += "<input id=\"ssid\" name=\"ssid\" type=\"text\" value=\"" + htmlEscape(nvs.getWifiSsid()) + "\" placeholder=\"SSID\">";
+        html += "<input id=\"ssid\" name=\"ssid\" type=\"text\" placeholder=\"Preencha para trocar de rede\">";
 
         html += "<label for=\"pass\">Senha Wi-Fi</label>";
         html += "<input id=\"pass\" name=\"pass\" type=\"password\" placeholder=\"Senha\">";
@@ -295,6 +290,8 @@ private:
 public:
     CaptivePortalManager(NvsConfigManager& n, DisplayHAL& d, SfxSynth& s)
         : nvs(n), display(d), sfx(s) {}
+
+    static IPAddress setupAddress() { return IPAddress(192, 168, 4, 1); }
 
     bool isActive() const { return active; }
 
@@ -363,7 +360,19 @@ public:
         }
     }
 
+    bool isSoftApRequest(WebServer& server) const {
+        const IPAddress apIp = WiFi.softAPIP();
+        return active && apIp != IPAddress(0, 0, 0, 0) && server.client().localIP() == apIp;
+    }
+
+    bool requireSoftApRequest(WebServer& server) const {
+        if (isSoftApRequest(server)) return true;
+        server.send(404, "text/plain", "Portal indisponivel nesta interface");
+        return false;
+    }
+
     void serveSetupPage(WebServer& server) {
+        if (!requireSoftApRequest(server)) return;
         notifyUserActivity();
         String html = buildSetupPage();
         int finRes = -1;
@@ -374,7 +383,7 @@ public:
                  " fin=" + String(finRes) + " ua=" + uaShort(server));
     }
 
-    void startPortal(bool manual = false) {
+    bool startPortal(bool manual = false) {
         notifyUserActivity();
         openedManually = manual;
         awaitingNewConnection = false;
@@ -384,13 +393,10 @@ public:
             nvs.setPortalManual(manual);
             setRobotState(STATE_PORTAL);
             ensureHttpServerReady();
-            return;
+            return true;
         }
 
         ensureWifiEventHooks();
-        active = true;
-        nvs.setPortalActive(true);
-        nvs.setPortalManual(manual);
         onPortalStateChanged(true);
 
         // Coexistencia ESP-IDF: nunca desativar Wi-Fi modem sleep com controlador BT habilitado
@@ -443,16 +449,31 @@ public:
             animPaused = false;
         }
 
-        IPAddress apIp(192, 168, 4, 1);
+        IPAddress apIp = setupAddress();
         IPAddress apMask(255, 255, 255, 0);
         bool cfgOk = true;
-        if (WiFi.softAPIP() != apIp) {
+        if (apOk && WiFi.softAPIP() != apIp) {
             cfgOk = WiFi.softAPConfig(apIp, apIp, apMask);
             delay(100);
         }
 
         IPAddress realIp = WiFi.softAPIP();
-        bool dnsOk = dnsServer.start(53, realIp);
+        const bool dnsOk = apOk && cfgOk && realIp == apIp && dnsServer.start(53, realIp);
+        if (!dnsOk) {
+            dnsServer.stop();
+            WiFi.softAPdisconnect(!keepStaOnline);
+            WiFi.mode(WIFI_STA);
+            WiFi.setAutoReconnect(true);
+            openedManually = false;
+            onPortalStateChanged(false);
+            Serial.printf("EVT:LOG=[Portal] Falha de inicializacao (AP=%d config=%d DNS=%d).\n",
+                          apOk, cfgOk, dnsOk);
+            return false;
+        }
+
+        active = true;
+        nvs.setPortalActive(true);
+        nvs.setPortalManual(manual);
 
         ensureHttpServerReady();
         setRobotState(STATE_PORTAL);
@@ -466,11 +487,10 @@ public:
         logDebug(initMsg);
 
         Serial.println("EVT:PORTAL=1");
-        Serial.printf("EVT:AP_PASS=%s\n", nvs.getApPassword().c_str());
-        Serial.printf("EVT:DEVICE_TOKEN=%s\n", nvs.getDeviceToken().c_str());
-        Serial.printf("EVT:LOG=Portal Cativo aberto (WPA2)! Conecte no Wi-Fi '%s' (senha=%s) -> http://%s\n",
-                      CAPTIVE_AP_SSID, nvs.getApPassword().c_str(), realIp.toString().c_str());
+        Serial.printf("EVT:LOG=Portal Cativo aberto (WPA2): %s -> http://%s\n",
+                      CAPTIVE_AP_SSID, realIp.toString().c_str());
         sendTelemetryPacket();
+        return true;
     }
 
     void stopPortal() {
@@ -553,10 +573,7 @@ public:
         });
 
         server.on("/api/wifi_scan", HTTP_GET, [this, &server]() {
-            if (!active && !nvs.validateBearerToken(server.header("Authorization"))) {
-                server.send(401, "application/json", "{\"ok\":false,\"error\":\"Nao autorizado\"}");
-                return;
-            }
+            if (!requireSoftApRequest(server)) return;
             notifyUserActivity();
             nvs.setScanInProgress(true);
             bool staWasOff = ((WiFi.getMode() & WIFI_STA) == 0);
@@ -612,6 +629,7 @@ public:
         });
 
         server.on("/save", HTTP_POST, [this, &server]() {
+            if (!requireSoftApRequest(server)) return;
             notifyUserActivity();
             String ssid = server.arg("ssid");
             String pass = server.arg("pass");
@@ -661,7 +679,7 @@ public:
         });
 
         auto sendProbeRedirect = [this, &server]() {
-            if (active) {
+            if (isSoftApRequest(server)) {
                 String realIp = WiFi.softAPIP().toString();
                 if (server.hostHeader().startsWith(realIp)) {
                     serveSetupPage(server);

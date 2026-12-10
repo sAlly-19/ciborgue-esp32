@@ -2,8 +2,11 @@
 #define CIBORGUE_VOICE_MANAGER_H
 
 #include <Arduino.h>
+#include <atomic>
+#include <new>
+#include "voice_turn.h"
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include "gemini_tls.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -195,9 +198,9 @@ public:
     }
 };
 
+template <size_t CAPACITY>
 class MicCaptureRing {
 private:
-    static constexpr size_t CAPACITY = 80000U; // 5.0s @ 16 kHz mono (160 KB PSRAM)
     int16_t* buf = nullptr;
     size_t head = 0;
     size_t tail = 0;
@@ -245,28 +248,23 @@ public:
     size_t push(const int16_t* src, size_t n) {
         if (!buf || !src || n == 0 || !mux) return 0;
         xSemaphoreTake(mux, portMAX_DELAY);
-        if (n >= CAPACITY) {
-            const int16_t* recent = src + (n - CAPACITY);
-            memcpy(buf, recent, CAPACITY * sizeof(int16_t));
-            head = 0;
-            tail = 0;
-            count = CAPACITY;
-        } else {
-            size_t overflow = (count + n > CAPACITY) ? (count + n - CAPACITY) : 0;
-            if (overflow > 0) {
-                tail = (tail + overflow) % CAPACITY;
-                count -= overflow;
-            }
-            size_t first = min(n, CAPACITY - head);
-            memcpy(buf + head, src, first * sizeof(int16_t));
-            if (n > first) {
-                memcpy(buf, src + first, (n - first) * sizeof(int16_t));
-            }
-            head = (head + n) % CAPACITY;
-            count += n;
+        const size_t availableSpace = CAPACITY - count;
+        const size_t toWrite = min(n, CAPACITY);
+        const int16_t* recent = src + (n - toWrite);
+        if (toWrite > availableSpace) {
+            const size_t overwritten = toWrite - availableSpace;
+            tail = (tail + overwritten) % CAPACITY;
+            count -= overwritten;
         }
+        const size_t first = min(toWrite, CAPACITY - head);
+        memcpy(buf + head, recent, first * sizeof(int16_t));
+        if (toWrite > first) {
+            memcpy(buf, recent + first, (toWrite - first) * sizeof(int16_t));
+        }
+        head = (head + toWrite) % CAPACITY;
+        count += toWrite;
         xSemaphoreGive(mux);
-        return n;
+        return min(n, availableSpace);
     }
 
     size_t pop(int16_t* dst, size_t maxN) {
@@ -302,8 +300,8 @@ private:
 
     GeminiLiveClient liveClient;
     LiveAudioRing liveRing;
-    MicCaptureRing micRing;
-    MicCaptureRing wakeRing;
+    MicCaptureRing<VOICE_SAMPLE_RATE * (VOICE_PREROLL_MS + VoiceConnectionTiming::TimeoutMs) / 1000U> micRing;
+    MicCaptureRing<80000U> wakeRing;
     WakeWordEngine wakeEngine;
     TaskHandle_t livePlayTaskHandle = nullptr;
     TaskHandle_t micCaptureTaskHandle = nullptr;
@@ -311,17 +309,146 @@ private:
     size_t pcmDecodeCap = 0;
     int16_t* liveTxBuf = nullptr;
 
-    volatile bool micStreamActive = false;
-    volatile bool micCapturePaused = false;
-    volatile bool vadTriggerRequested = false;
-    volatile bool micHeardSpeechInTurn = false;
-    volatile unsigned long micLastVoiceMs = 0;
+    std::atomic<bool> micStreamActive{false};
+    VoiceTurn voiceTurn;
+    uint32_t voiceSession = 0;
+    std::atomic<bool> micOverflow{false};
+    std::atomic<bool> micSpeechCandidate{false};
+    std::atomic<uint32_t> micSpeechStartedAt{0};
+    std::atomic<bool> micSpeechConfirmed{false};
+    std::atomic<uint32_t> micCapturedThrough{0};
+    std::atomic<uint32_t> playbackEpoch{0};
+    std::atomic<bool> playbackStarted{false};
+    std::atomic<bool> playbackFinished{false};
+    std::atomic<bool> playbackFailed{false};
+    std::atomic<uint32_t> playbackEndedAt{0};
+
+    struct LiveConnectionAttempt {
+        VoiceManager& voice;
+        String key;
+        String prompt;
+        String name;
+        bool allowTools;
+        std::atomic<bool> canceled{false};
+        std::atomic<int> result{0};
+
+        LiveConnectionAttempt(VoiceManager& owner, const String& systemPrompt, bool toolsEnabled)
+            : voice(owner), key(owner.nvs.getGeminiKey()), prompt(systemPrompt),
+              name(owner.nvs.getTtsVoice()), allowTools(toolsEnabled) {}
+    };
+
+    LiveConnectionAttempt* liveConnectionAttempt = nullptr;
+
+    void reapLiveConnection() {
+        if (liveConnectionAttempt && liveConnectionAttempt->result.load() != 0) {
+            if (liveConnectionAttempt->canceled.load()) liveClient.disconnect(false);
+            delete liveConnectionAttempt;
+            liveConnectionAttempt = nullptr;
+        }
+    }
+
+    static void liveConnectTaskEntry(void* arg) {
+        auto& attempt = *static_cast<LiveConnectionAttempt*>(arg);
+        auto& voice = attempt.voice;
+        bool connected = voice.liveClient.connect(attempt.key, attempt.prompt, attempt.name,
+                                                  voice.tools, &attempt.canceled, attempt.allowTools);
+        attempt.result.store(connected ? 1 : -1);
+        vTaskDelete(nullptr);
+    }
+
+    void voicePhase(VoiceTurn::Phase phase, RobotState state, const char* subtitle) {
+        if (voiceTurn.phase() != phase) {
+            voiceTurn.enter(phase);
+            serialPrintf("EVT:LOG=[Live] sessao=%lu fase=%u\n",
+                         (unsigned long)voiceSession, (unsigned)phase);
+        }
+        setRobotState(state);
+        display.setSubtitle(subtitle);
+    }
+
+    void resetMicTurn() {
+        micSpeechConfirmed.store(false);
+        micHeardSpeechInTurn = false;
+    }
+
+    void voiceFailure(const char* cause, bool chirp) {
+        serialPrintf("EVT:LOG=[Live] sessao=%lu status=%s\n", (unsigned long)voiceSession, cause);
+        display.setSubtitle("Voz indisponível");
+        setRobotEmotion(EMO_SAD);
+        if (chirp) sfx.play(SFX_OFFLINE, 0.55f);
+        delay(450);
+        setRobotEmotion(EMO_NEUTRAL);
+    }
+
+    bool connectLive(const String& systemPrompt, bool allowTools) {
+        reapLiveConnection();
+        if (liveConnectionAttempt) {
+            voiceFailure("connection_busy", true);
+            return false;
+        }
+        auto* attempt = new (std::nothrow) LiveConnectionAttempt(*this, systemPrompt, allowTools);
+        if (!attempt) {
+            voiceFailure("connection_memory", true);
+            return false;
+        }
+        liveConnectionAttempt = attempt;
+        const VoiceConnectionTiming timing(millis());
+        if (xTaskCreatePinnedToCore(liveConnectTaskEntry, "LiveConnect", 12288, attempt,
+                                    1, nullptr, 1) != pdPASS) {
+            delete attempt;
+            liveConnectionAttempt = nullptr;
+            voiceFailure("task", true);
+            return false;
+        }
+
+        bool warned = false;
+        while (true) {
+            const char* failure = nullptr;
+            const uint32_t now = millis();
+            const uint32_t elapsed = timing.elapsed(now);
+            int result = attempt->result.load();
+            if (!nvs.isWifiConnected()) {
+                failure = "offline";
+            } else if (timing.expired(now)) {
+                failure = "timeout";
+            } else if (micOverflow.load()) {
+                failure = "mic_buffer";
+            }
+            if (failure) {
+                attempt->canceled.store(true);
+                micStreamActive = false;
+                voiceFailure(failure, !warned || !timing.expired(now));
+                return false;
+            }
+            if (result != 0) {
+                reapLiveConnection();
+                if (result < 0) {
+                    voiceFailure(liveClient.wasAuthenticationRejected() ? "invalid_key" : "connection", true);
+                }
+                if (result > 0) {
+                    serialPrintf("EVT:LOG=[Live] sessao=%lu status=ready ms=%lu\n",
+                                 (unsigned long)voiceSession, (unsigned long)elapsed);
+                }
+                return result > 0;
+            }
+            if (!warned && timing.slow(now)) {
+                warned = true;
+                serialPrintf("EVT:LOG=[Live] sessao=%lu status=slow ms=%lu\n",
+                             (unsigned long)voiceSession, (unsigned long)elapsed);
+                sfx.play(SFX_OFFLINE, 0.45f);
+            }
+            delay(10);
+        }
+    }
+    std::atomic<bool> micCapturePaused{false};
+    std::atomic<bool> micHeardSpeechInTurn{false};
+    std::atomic<unsigned long> micLastVoiceMs{0};
 
     volatile bool liveSessionActive = false;
-    volatile bool livePlaybackEnabled = false;
-    volatile bool liveTurnEnded = false;
-    volatile bool liveAbortPlayback = false;
-    volatile bool livePlayActive = false;
+    std::atomic<bool> livePlaybackEnabled{false};
+    std::atomic<bool> liveTurnEnded{false};
+    std::atomic<bool> liveAbortPlayback{false};
+    std::atomic<bool> livePlayActive{false};
     volatile bool liveTestRequested = false;
     volatile bool wakeResetRequested = false;
     String liveTestPrompt = "";
@@ -581,8 +708,11 @@ private:
             String payload;
             serializeJson(reqDoc, payload);
 
-            WiFiClientSecure client;
-            client.setInsecure();
+            if (!GeminiTlsClient::clockReady()) {
+                Serial.println("EVT:LOG=[TTS] Aguardando sincronizacao do relogio para TLS.");
+                break;
+            }
+            GeminiTlsClient client;
             client.setTimeout(12);
             HTTPClient https;
             https.setReuse(false);
@@ -936,7 +1066,7 @@ private:
 
     void extractAndStripInlineAudio(char* msgPtr, size_t& msgLen, bool wakeConfirmed,
                                     bool& gotAudioTurn, bool& loggedFirstAudio,
-                                    unsigned long tPromptSent, unsigned long& thinkStartedAtMs,
+                                    unsigned long tPromptSent,
                                     unsigned long& lastActivityMs) {
         if (!msgPtr || msgLen == 0 || !pcmDecodeBuf || pcmDecodeCap < 65536U) return;
         char* cursor = msgPtr;
@@ -978,10 +1108,10 @@ private:
                     if (decRc == 0 && rawBytes >= 2) {
                         size_t frames = rawBytes / sizeof(int16_t);
                         liveTurnEnded = false;
+                        playbackFinished.store(false);
                         liveRing.push(reinterpret_cast<const int16_t*>(pcmDecodeBuf), frames);
                         if (wakeConfirmed) {
                             gotAudioTurn = true;
-                            thinkStartedAtMs = 0;
                             if (!loggedFirstAudio) {
                                 loggedFirstAudio = true;
                                 Serial.printf("EVT:LOG=[Live] Primeiro audio em %lums\n",
@@ -1037,13 +1167,10 @@ private:
                 if (liveRing.available() > 0) {
                     liveRing.clear();
                 }
-                if (liveSessionActive && liveTurnEnded && currentState == STATE_THINK) {
-                    setRobotState(STATE_LISTEN);
-                    display.setSubtitle("Ouvindo...");
-                }
                 delay(8);
                 continue;
             }
+            const uint32_t epoch = playbackEpoch.load();
             size_t avail = liveRing.available();
             // Pre-buffer de 350ms (8400 samples @ 24kHz) para eliminar cortes por jitter Wi-Fi/TLS
             if (avail < 8400 && !(liveTurnEnded && avail > 0)) {
@@ -1052,22 +1179,28 @@ private:
             }
 
             if (!audio.lockTx(pdMS_TO_TICKS(1500), true)) {
-                delay(10);
+                if (epoch == playbackEpoch.load() && !liveAbortPlayback) {
+                    playbackFailed.store(true);
+                }
+                continue;
+            }
+            livePlayActive = true;
+            if (epoch != playbackEpoch.load() || liveAbortPlayback || !livePlaybackEnabled) {
+                audio.unlockTx();
+                livePlayActive = false;
                 continue;
             }
             audio.setTxSampleRate(24000);
             ttsSpeaking = true;
-            livePlayActive = true;
-            setRobotState(STATE_SPEAK);
-
-            unsigned long drySinceMs = 0;
+            playbackFinished.store(false);
+            playbackStarted.store(true);
+            bool writeFailed = false;
             while (true) {
                 if (liveAbortPlayback || !livePlaybackEnabled || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) {
                     break;
                 }
                 size_t got = liveRing.pop(pcmChunk, 256);
                 if (got > 0) {
-                    drySinceMs = 0;
                     float volGain = (float)nvs.getSfxVolume() / 100.0f * 0.70f;
                     double sumSq = 0.0;
                     int crossings = 0;
@@ -1086,31 +1219,31 @@ private:
                     float amp = constrain(rms / 8500.0f, 0.0f, 1.0f);
                     float zcr = constrain((float)crossings / (float)got * 2.5f, 0.0f, 1.0f);
                     display.setLipSync(amp, zcr);
-                    audio.writePcm(outChunk, got);
+                    if (!audio.writePcm(outChunk, got)) {
+                        writeFailed = true;
+                        break;
+                    }
                 } else {
-                    if (liveTurnEnded) {
-                        break;
-                    }
-                    if (drySinceMs == 0) {
-                        drySinceMs = millis();
-                    }
-                    if ((millis() - drySinceMs) >= 3500UL) {
-                        break;
-                    }
-                    memset(outChunk, 0, sizeof(outChunk));
-                    display.setLipSync(0.0f, 0.0f);
-                    audio.writePcm(outChunk, 256);
+                    // Drain the last burst as soon as TX has caught up to the ring.
+                    // Gemini still has to complete the turn before listening resumes.
+                    break;
                 }
             }
 
+            const bool completed = !liveAbortPlayback && livePlaybackEnabled;
+            if (completed && !writeFailed && !audio.drainVoiceTx(liveAbortPlayback)) {
+                writeFailed = !liveAbortPlayback.load();
+            }
+            const uint32_t endedAt = millis();
             display.setLipSync(0.0f, 0.0f);
             audio.clearTxDma();
             audio.setTxSampleRate(SFX_SAMPLE_RATE);
             audio.unlockTx();
 
-            if (liveSessionActive && livePlaybackEnabled && !liveAbortPlayback && currentState == STATE_SPEAK && !isRobotSleeping()) {
-                setRobotState(STATE_LISTEN);
-                display.setSubtitle("Ouvindo...");
+            if (epoch == playbackEpoch.load() && writeFailed) playbackFailed.store(true);
+            if (epoch == playbackEpoch.load() && completed && !writeFailed && !liveAbortPlayback) {
+                playbackEndedAt.store(endedAt);
+                playbackFinished.store(true);
             }
             ttsSpeaking = false;
             livePlayActive = false;
@@ -1118,14 +1251,29 @@ private:
     }
 
     void runLiveSession(bool openedManually, const String& initialTextPrompt = "", bool exitAfterFirstTurn = false, bool wakeWordTriggered = false) {
-        if (!nvs.isWifiConnected() || !nvs.hasGeminiKey()) {
-            return;
+        // Do not open the cloud stream before a local wake or an explicit request.
+        if (!openedManually && !wakeWordTriggered && initialTextPrompt.isEmpty()) return;
+        ++voiceSession;
+        ++playbackEpoch;
+        micOverflow.store(false);
+        micSpeechConfirmed.store(false);
+        micSpeechCandidate.store(false);
+        playbackStarted.store(false);
+        playbackFinished.store(false);
+        playbackFailed.store(false);
+        if (wakeWordTriggered) {
+            notifyUserActivity();
+            display.dismissOverlay();
+            setRobotEmotion(EMO_CURIOUS);
+            voicePhase(VoiceTurn::Activation, STATE_LISTEN, "Ouvindo...");
         }
-
-        // Aguarda eventual request HTTP do TTS encerrar antes de abrir socket TLS Live
-        unsigned long waitStart = millis();
-        while (ttsBusy && (millis() - waitStart) < 3000UL) {
-            delay(15);
+        if (!nvs.isWifiConnected() || !nvs.hasGeminiKey()) {
+            micStreamActive = false;
+            if (wakeWordTriggered || openedManually) {
+                voiceFailure(nvs.isWifiConnected() ? "missing_key" : "offline", true);
+            }
+            finishLiveSession(false);
+            return;
         }
 
         bool wakeConfirmed = (openedManually || wakeWordTriggered || initialTextPrompt.length() > 0);
@@ -1173,33 +1321,21 @@ private:
         unsigned long tConn0 = millis();
         const bool speakOnlyMode = (initialTextPrompt.length() > 0 && exitAfterFirstTurn);
         String sysPrompt = buildLiveSystemPrompt(openedManually || wakeWordTriggered, speakOnlyMode);
-        if (!liveClient.connect(nvs.getGeminiKey(), sysPrompt, nvs.getTtsVoice(), tools)) {
-            micStreamActive = false;
-            micCapturePaused = false;
-            micRing.clear();
-            liveSessionActive = false;
-            livePlaybackEnabled = false;
-            micListening = false;
-            if (currentState == STATE_LISTEN) {
-                setRobotState(STATE_IDLE);
-                display.setSubtitle("Ciborgue Pronto");
-            }
+        if (!connectLive(sysPrompt, !speakOnlyMode)) {
+            finishLiveSession(false);
             return;
+        }
+        if (wakeConfirmed) {
+            if (speakOnlyMode) {
+                voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
+            } else {
+                voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
+            }
         }
 
         serialPrintf("EVT:LOG=[Live] Conectado em %lums (buffer mic=%ums).\n",
                       (unsigned long)(millis() - tConn0),
                       (unsigned)((micRing.available() * 1000U) / VOICE_SAMPLE_RATE));
-
-        // Se o usuario apenas disse "Ciborgue" e pausou esperando o rosto Curious para falar,
-        // nao deixar o tempo do handshake TLS contar como silencio para pular para STATE_THINK!
-        if (wakeWordTriggered && initialTextPrompt.length() == 0) {
-            unsigned long sinceVoice = (millis() >= micLastVoiceMs) ? (millis() - micLastVoiceMs) : 0UL;
-            if (sinceVoice >= 650UL) {
-                micHeardSpeechInTurn = false;
-                micLastVoiceMs = millis();
-            }
-        }
 
         unsigned long tPromptSent = millis();
         if (initialTextPrompt.length() > 0) {
@@ -1208,7 +1344,9 @@ private:
         }
 
         bool gotAudioTurn = false;
-        bool playedAudioInSession = false;
+        bool replyPending = false;
+        bool replyHadAudio = false;
+        uint32_t serverTurnEndedAt = 0;
         bool loggedFirstAudio = false;
         bool sentEndStream = false;
         bool sleepRequestedInSession = false;
@@ -1217,8 +1355,8 @@ private:
 
         unsigned long sessionStartMs = millis();
         unsigned long lastActivityMs = sessionStartMs;
-        unsigned long thinkStartedAtMs = 0;
         bool forceExitSession = false;
+        const char* sessionFailure = nullptr;
 
         while (liveClient.isConnected() && !forceExitSession) {
             unsigned long now = millis();
@@ -1226,21 +1364,54 @@ private:
                 serialWriteLine("EVT:LOG=[Live] Ignorado silenciosamente (timeout sem Ciborgue).");
                 break;
             }
-            if (!ttsSpeaking && !livePlayActive && liveRing.available() == 0 && (now - lastActivityMs) >= LIVE_SESSION_IDLE_MS) {
-                serialPrintf("EVT:LOG=[Live] %lus de silencio apos fala -> encerrando escuta.\n",
-                             (unsigned long)(LIVE_SESSION_IDLE_MS / 1000UL));
+            if (!nvs.isWifiConnected() || micOverflow.load() || playbackFailed.load()) {
+                sessionFailure = !nvs.isWifiConnected() ? "offline" :
+                                 micOverflow.load() ? "mic_buffer" : "audio_output";
                 break;
             }
-            if ((exitAfterFirstTurn || sleepRequestedInSession) && playedAudioInSession && liveTurnEnded &&
-                !livePlayActive && liveRing.available() == 0 && (now - lastActivityMs) > 250UL) {
-                break;
+            if (playbackStarted.exchange(false) && wakeConfirmed) {
+                resetMicTurn();
+                micSpeechCandidate.store(false);
+                voicePhase(VoiceTurn::Reply, STATE_SPEAK, "Respondendo...");
             }
-            if (wakeConfirmed && currentState == STATE_THINK && !livePlayActive && liveRing.available() == 0 &&
-                thinkStartedAtMs > 0 && (now - thinkStartedAtMs) > 4500UL) {
-                setRobotState(STATE_LISTEN);
-                display.setSubtitle("Ouvindo...");
-                sentEndStream = false;
-                thinkStartedAtMs = 0;
+            if (replyPending && !livePlayActive && liveRing.available() == 0) {
+                bool finished = playbackFinished.exchange(false);
+                const bool silent = !replyHadAudio || nvs.isSfxMuted() || nvs.getSfxVolume() == 0;
+                if (!finished && !silent && uint32_t(now - serverTurnEndedAt) >= 1000U) {
+                    sessionFailure = "audio_completion";
+                    break;
+                }
+                if (finished || silent) {
+                    uint32_t endedAt = finished ? playbackEndedAt.load() : serverTurnEndedAt;
+                    if (exitAfterFirstTurn || sleepRequestedInSession) break;
+                    voicePhase(VoiceTurn::Continuation, STATE_LISTEN, "Ouvindo...");
+                    voiceTurn.openContinuation(endedAt);
+                    serialPrintf("EVT:LOG=[Live] sessao=%lu fim_audio_ms=%lu\n",
+                                 (unsigned long)voiceSession, (unsigned long)endedAt);
+                    replyPending = false;
+                }
+            }
+            if (voiceTurn.phase() == VoiceTurn::Continuation && !manualListenRequested) {
+                bool confirmed = micSpeechConfirmed.load();
+                bool candidate = micSpeechCandidate.load();
+                uint32_t startedAt = micSpeechStartedAt.load();
+                bool startedInWindow = voiceTurn.acceptsSpeech(startedAt, LIVE_SESSION_IDLE_MS);
+                if (confirmed && startedInWindow) {
+                    voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
+                } else {
+                    const bool pending = candidate && startedInWindow &&
+                                         uint32_t(now - startedAt) < 100U;
+                    if (voiceTurn.continuationExpired(now, LIVE_SESSION_IDLE_MS,
+                                                      pending || voiceTurn.awaitingCapture(
+                                                          now, micCapturedThrough.load(), LIVE_SESSION_IDLE_MS))) {
+                        break;
+                    }
+                }
+            } else if (voiceTurn.phase() != VoiceTurn::Continuation && !replyPending &&
+                       !ttsSpeaking && !livePlayActive && liveRing.available() == 0 &&
+                       (now - lastActivityMs) >= LIVE_SESSION_IDLE_MS &&
+                       !(micHeardSpeechInTurn && (now - micLastVoiceMs) < 2200U)) {
+                break;
             }
 
             // 1. Drena mensagens WebSocket pendentes sem bloquear a captura I2S
@@ -1256,13 +1427,14 @@ private:
                 if (strstr(msgPtr, "\"inlineData\"") != nullptr) {
                     extractAndStripInlineAudio(msgPtr, msgLen, wakeConfirmed,
                                                gotAudioTurn, loggedFirstAudio,
-                                               tPromptSent, thinkStartedAtMs, lastActivityMs);
+                                               tPromptSent, lastActivityMs);
                 }
 
                 bool hasControlKeys = (strstr(msgPtr, "\"toolCall\"") != nullptr) ||
                                       (strstr(msgPtr, "\"inputTranscription\"") != nullptr) ||
                                       (strstr(msgPtr, "\"outputTranscription\"") != nullptr) ||
                                       (strstr(msgPtr, "\"turnComplete\"") != nullptr) ||
+                                      (strstr(msgPtr, "\"generationComplete\"") != nullptr) ||
                                       (strstr(msgPtr, "\"interrupted\"") != nullptr);
                 if (!hasControlKeys) {
                     continue;
@@ -1276,7 +1448,7 @@ private:
 
                 JsonObject toolCall = doc["toolCall"].as<JsonObject>();
                 if (!toolCall.isNull() && toolCall["functionCalls"].is<JsonArray>()) {
-                    if (!wakeConfirmed) {
+                    if (!wakeConfirmed || speakOnlyMode) {
                         // Nao executa ferramentas enquanto o usuario nao chamou pelo nome
                         continue;
                     }
@@ -1328,34 +1500,29 @@ private:
                     if (sc["inputTranscription"]["text"].is<const char*>()) {
                         String inPart = sc["inputTranscription"]["text"].as<String>();
                         inputTranscript += inPart;
-                        String cleanIn = sanitizeTranscript(inputTranscript);
-                        if (cleanIn.length() > 0) {
-                            Serial.printf("EVT:LOG=[Live] Ouvido: %s\n", cleanIn.c_str());
-                        }
                         if (!wakeConfirmed && containsWakeWord(inputTranscript)) {
                             wakeConfirmed = true;
                             livePlaybackEnabled = true;
                             notifyUserActivity();
-                            if (!livePlayActive && liveRing.available() == 0 && currentState == STATE_IDLE) {
-                                setRobotState(STATE_LISTEN);
-                                display.setSubtitle("Ouvindo...");
-                            }
+                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                             Serial.println("EVT:LOG=[Live] Wake word Ciborgue confirmada!");
                         }
                     }
 
                     if (sc["interrupted"].is<bool>() && sc["interrupted"].as<bool>()) {
                         liveAbortPlayback = true;
-                        unsigned long w = millis();
-                        while (livePlayActive && (millis() - w) < 120UL) delay(5);
+                        ++playbackEpoch;
+                        while (livePlayActive) delay(5);
+                        playbackStarted.store(false);
+                        playbackFinished.store(false);
+                        gotAudioTurn = false;
+                        replyPending = false;
                         liveRing.clear();
                         liveAbortPlayback = false;
                         liveTurnEnded = false;
                         liveTranscript = "";
                         if (wakeConfirmed) {
-                            setRobotState(STATE_LISTEN);
-                            display.setSubtitle("Ouvindo...");
-                            thinkStartedAtMs = 0;
+                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                             lastActivityMs = millis();
                         }
                     }
@@ -1368,6 +1535,10 @@ private:
                         }
                     }
 
+                    if (sc["generationComplete"] | false) {
+                        liveTurnEnded = true;
+                    }
+
                     if (sc["turnComplete"].is<bool>() && sc["turnComplete"].as<bool>()) {
                         if (!wakeConfirmed) {
                             liveRing.clear();
@@ -1375,9 +1546,16 @@ private:
                             forceExitSession = true;
                             break;
                         }
+                        replyHadAudio = gotAudioTurn;
+                        serverTurnEndedAt = millis();
+                        replyPending = true;
                         liveTurnEnded = true;
                         inputTranscript = "";
-                        micHeardSpeechInTurn = false;
+                        if (!replyHadAudio || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) {
+                            resetMicTurn();
+                            micSpeechCandidate.store(false);
+                            micRing.clear();
+                        }
                         sentEndStream = false;
                         String spoken = sanitizeTranscript(liveTranscript);
                         liveTranscript = "";
@@ -1385,16 +1563,10 @@ private:
                             serialPrintf("EVT:SAY=%s\n", spoken.c_str());
                         }
                         if (gotAudioTurn) {
-                            playedAudioInSession = true;
                             personality.onInteraction();
                             lastActivityMs = millis();
                         }
                         gotAudioTurn = false;
-                        if (!livePlayActive && liveRing.available() == 0 && currentState == STATE_THINK) {
-                            setRobotState(STATE_LISTEN);
-                            display.setSubtitle("Ouvindo...");
-                            thinkStartedAtMs = 0;
-                        }
                         requestTelemetryPacket();
                     }
                 }
@@ -1407,26 +1579,27 @@ private:
                 if (manualListenRequested) {
                     manualListenRequested = false;
                     liveAbortPlayback = true;
-                    unsigned long w = millis();
-                    while (livePlayActive && (millis() - w) < 150UL) delay(5);
+                    ++playbackEpoch;
+                    while (livePlayActive) delay(5);
+                    playbackStarted.store(false);
                     liveRing.clear();
                     liveAbortPlayback = false;
                     liveTurnEnded = false;
                     liveTranscript = "";
+                    replyPending = false;
+                    gotAudioTurn = false;
+                    playbackFinished.store(false);
                     micCapturePaused = true;
                     sfx.play(SFX_WAKE, 0.65f);
                     sfx.waitIdle(220);
                     micRing.clear();
-                    micHeardSpeechInTurn = false;
+                    resetMicTurn();
                     micLastVoiceMs = millis();
                     micCapturePaused = false;
-                    setRobotState(STATE_LISTEN);
-                    display.setSubtitle("Ouvindo...");
-                    thinkStartedAtMs = 0;
+                    voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                     lastActivityMs = millis();
                 } else {
                     micRing.clear();
-                    micHeardSpeechInTurn = false;
                 }
                 lastActivityMs = millis();
                 delay(4);
@@ -1439,19 +1612,18 @@ private:
                 sfx.play(SFX_WAKE, 0.65f);
                 sfx.waitIdle(220);
                 micRing.clear();
-                micHeardSpeechInTurn = false;
+                resetMicTurn();
                 micLastVoiceMs = millis();
                 micCapturePaused = false;
-                setRobotState(STATE_LISTEN);
-                display.setSubtitle("Ouvindo...");
-                thinkStartedAtMs = 0;
+                voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                 lastActivityMs = millis();
                 continue;
             }
 
             // 3. Drena audio continuo do micRing (incluindo audio falado durante o handshake TLS)
             bool sentAnyTx = false;
-            if (initialTextPrompt.length() == 0 && liveTxBuf != nullptr) {
+            if (!replyPending && initialTextPrompt.length() == 0 && liveTxBuf != nullptr &&
+                voiceTurn.phase() != VoiceTurn::Continuation && voiceTurn.phase() != VoiceTurn::Reply) {
                 for (int txIdx = 0; txIdx < 4; ++txIdx) {
                     size_t avail = micRing.available();
                     size_t chunkGoal = (avail >= 1600U) ? 1600U : (avail >= LIVE_CHUNK_SAMPLES ? (size_t)LIVE_CHUNK_SAMPLES : 0U);
@@ -1465,20 +1637,16 @@ private:
 
                 if (micHeardSpeechInTurn) {
                     unsigned long curMs = millis();
-                    unsigned long silenceMs = (curMs >= micLastVoiceMs) ? (curMs - micLastVoiceMs) : 0UL;
+                    unsigned long silenceMs = curMs - micLastVoiceMs;
                     if (silenceMs < 1000UL) {
                         lastActivityMs = curMs;
                         sentEndStream = false;
-                        if (wakeConfirmed && currentState == STATE_THINK && !livePlayActive && liveRing.available() == 0) {
-                            setRobotState(STATE_LISTEN);
-                            display.setSubtitle("Ouvindo...");
-                            thinkStartedAtMs = 0;
+                        if (wakeConfirmed && voiceTurn.phase() == VoiceTurn::Processing && !livePlayActive && liveRing.available() == 0) {
+                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                         }
-                    } else if (silenceMs >= 1100UL && wakeConfirmed && currentState == STATE_LISTEN &&
+                    } else if (silenceMs >= 1100UL && wakeConfirmed && voiceTurn.phase() == VoiceTurn::Listening &&
                                !livePlayActive && liveRing.available() == 0) {
-                        setRobotState(STATE_THINK);
-                        display.setSubtitle("Pensando...");
-                        thinkStartedAtMs = curMs;
+                        voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
                         tPromptSent = curMs;
                         loggedFirstAudio = false;
                     }
@@ -1503,18 +1671,30 @@ private:
             }
         }
 
+        if (!sessionFailure && !liveClient.isConnected()) {
+            sessionFailure = nvs.isWifiConnected() ? "disconnected" : "offline";
+        }
+        finishLiveSession(sleepRequestedInSession);
+        if (sessionFailure && wakeConfirmed && !sleepRequestedInSession) {
+            voiceFailure(sessionFailure, true);
+            display.setSubtitle("Ciborgue Pronto");
+        }
+    }
+
+    void finishLiveSession(bool sleepRequestedInSession) {
         micStreamActive = false;
         micCapturePaused = false;
         micRing.clear();
-        micHeardSpeechInTurn = false;
+        resetMicTurn();
+        micSpeechCandidate.store(false);
         liveAbortPlayback = true;
-        unsigned long wEnd = millis();
-        while (livePlayActive && (millis() - wEnd) < 300UL) delay(5);
-        liveRing.clear();
+        ++playbackEpoch;
         livePlaybackEnabled = false;
-        liveAbortPlayback = false;
+        while (livePlayActive) delay(5);
+        liveRing.clear();
         liveTurnEnded = false;
-        liveClient.disconnect();
+        reapLiveConnection();
+        if (!liveConnectionAttempt) liveClient.disconnect();
         liveSessionActive = false;
         micListening = false;
         wakeRing.clear();
@@ -1530,7 +1710,8 @@ private:
         } else if (currentState == STATE_LISTEN || currentState == STATE_THINK || currentState == STATE_SPEAK) {
             setRobotState(STATE_IDLE);
         }
-        serialWriteLine("EVT:LOG=[Live] Sessao encerrada.");
+        voiceTurn.enter(VoiceTurn::Rest);
+        serialPrintf("EVT:LOG=[Live] sessao=%lu fase=0\n", (unsigned long)voiceSession);
         requestTelemetryPacket();
     }
 
@@ -1540,7 +1721,6 @@ private:
 
     void micCaptureTaskLoop() {
         int16_t chunk[320];
-        int speechFrames = 0;
         int activeSpeechFrames = 0;
         int warmupFrames = 0;
         int calFrames = 0;
@@ -1585,20 +1765,29 @@ private:
                 bool pauseNow = micCapturePaused || ttsSpeaking || livePlayActive ||
                                 (liveRing.available() > 0) || audio.isInSpeechEchoGuard(320);
                 if (!pauseNow) {
-                    micRing.push(chunk, got);
+                    uint32_t capturedAt = millis();
+                    if (micRing.push(chunk, got) != got) micOverflow.store(true);
                     // Limiar firme para evitar que ruido ambiente reinicie a janela de 8s apos a fala
                     float contThresh = max(noiseFloor * 1.85f + 180.0f, (float)nvs.getMicVadThreshold());
                     if (rms > contThresh) {
-                        activeSpeechFrames++;
-                        if (activeSpeechFrames >= 3) {
-                            micLastVoiceMs = millis();
+                        if (activeSpeechFrames == 0 && !micSpeechConfirmed.load()) {
+                            micSpeechStartedAt.store(capturedAt - (got * 1000U / VOICE_SAMPLE_RATE));
+                            micSpeechCandidate.store(true);
+                        }
+                        if (activeSpeechFrames < 3) ++activeSpeechFrames;
+                        if (activeSpeechFrames == 3) {
+                            micLastVoiceMs = capturedAt;
                             micHeardSpeechInTurn = true;
+                            micSpeechConfirmed.store(true);
                         }
                     } else {
                         activeSpeechFrames = 0;
+                        micSpeechCandidate.store(false);
                     }
+                    micCapturedThrough.store(capturedAt);
                 } else {
                     activeSpeechFrames = 0;
+                    micSpeechCandidate.store(false);
                 }
                 continue;
             }
@@ -1612,7 +1801,6 @@ private:
                            (currentState == STATE_SPEAK) ||
                            (currentState == STATE_PORTAL);
             if (blocked) {
-                speechFrames = 0;
                 wasBlocked = true;
                 delay(10);
                 continue;
@@ -1641,7 +1829,6 @@ private:
             pushPrerollChunk(chunk, got);
 
             if (!nvs.isMicVadEnabled()) {
-                speechFrames = 0;
                 noiseFloor = constrain(0.985f * noiseFloor + 0.015f * rms, 60.0f, 1800.0f);
                 continue;
             }
@@ -1656,29 +1843,13 @@ private:
                 continue;
             }
 
-            // Fallback apenas se o modelo offline nao inicializar
-            float threshold = max(noiseFloor * 1.65f + 150.0f, (float)nvs.getMicVadThreshold());
-            if (rms > threshold) {
-                speechFrames++;
-                if (speechFrames >= 4 && !vadTriggerRequested && !liveSessionActive) {
-                    speechFrames = 0;
-                    micRing.clear();
-                    copyPrerollToMicRing();
-                    micLastVoiceMs = millis();
-                    micHeardSpeechInTurn = true;
-                    micCapturePaused = false;
-                    micStreamActive = true;
-                    vadTriggerRequested = true;
-                }
-            } else {
-                speechFrames = 0;
-                noiseFloor = constrain(0.985f * noiseFloor + 0.015f * rms, 60.0f, 1800.0f);
-            }
+
         }
     }
 
     void micTaskLoop() {
         while (true) {
+            reapLiveConnection();
             if (wakeResetRequested) {
                 wakeResetRequested = false;
                 wakeEngine.reset();
@@ -1713,14 +1884,7 @@ private:
 
             if (manualListenRequested) {
                 manualListenRequested = false;
-                vadTriggerRequested = false;
                 runLiveSession(true);
-                continue;
-            }
-
-            if (vadTriggerRequested) {
-                vadTriggerRequested = false;
-                runLiveSession(false);
                 continue;
             }
 
@@ -1787,7 +1951,7 @@ public:
                          (unsigned)WakeWordEngine::SLICE_SAMPLES,
                          (unsigned)nvs.getWakeThresholdPct());
         } else {
-            serialWriteLine("EVT:LOG=[Wake] Falha ao iniciar Edge Impulse; fallback VAD ativo.");
+            serialWriteLine("EVT:LOG=[Wake] Falha ao iniciar Edge Impulse; escuta manual disponivel.");
         }
         if (!liveTestMux) liveTestMux = xSemaphoreCreateMutex();
         if (!prerollMux) prerollMux = xSemaphoreCreateMutex();

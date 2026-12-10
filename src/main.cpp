@@ -23,11 +23,13 @@
 #include "offline_engine.h"
 #include "gemini_brain.h"
 #include "voice_manager.h"
+#include "lan_tls_identity.h"
 #include "ai_job_queue.h"
 #include "wifi_api_server.h"
 
 // Instâncias globais dos subsistemas do Ciborgue
 NvsConfigManager nvsConfig;
+LanTlsIdentity lanTlsIdentity;
 LedController    ledController;
 DisplayHAL       displayHal;
 AudioHAL         audioHal;
@@ -36,7 +38,8 @@ MemoryManager    memoryManager;
 
 volatile RobotState currentState   = STATE_BOOT;
 FaceEmotion         currentEmotion = EMO_NEUTRAL;
-RobotTimer          activeTimer;
+TimerSchedule       timers;
+DatedReminders      reminders;
 
 volatile bool       animPaused     = false;
 volatile bool       animIsParked   = false;
@@ -49,12 +52,12 @@ CaptivePortalManager captivePortal(nvsConfig, displayHal, sfxSynth);
 PowerManager         powerManager(nvsConfig, ledController, displayHal, sfxSynth, touchSensor, pomodoroManager, captivePortal, personalityManager, alarmManager);
 CameraManager        cameraManager(nvsConfig, displayHal, sfxSynth);
 MeshManager          meshManager(nvsConfig, ledController, displayHal, pomodoroManager, alarmManager, sfxSynth, currentState, currentEmotion);
-ToolsController      toolsController(ledController, displayHal, nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, personalityManager, alarmManager, cameraManager, meshManager, currentEmotion, activeTimer);
+ToolsController      toolsController(ledController, displayHal, nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, personalityManager, alarmManager, cameraManager, meshManager, currentEmotion, timers);
 OfflineCommandEngine offlineEngine(nvsConfig, memoryManager, pomodoroManager, sfxSynth, powerManager, captivePortal, toolsController);
 GeminiBrain          geminiBrain(nvsConfig, memoryManager, toolsController, offlineEngine, sfxSynth, personalityManager);
 VoiceManager         voiceManager(audioHal, nvsConfig, displayHal, sfxSynth, geminiBrain, toolsController, memoryManager, personalityManager, currentState, currentEmotion);
 AiJobQueue           aiJobQueue(geminiBrain, displayHal, ledController, memoryManager, captivePortal, currentState, currentEmotion);
-WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, cameraManager, meshManager, voiceManager, aiJobQueue, currentState, currentEmotion, activeTimer);
+WifiApiServer        wifiApiServer(nvsConfig, ledController, displayHal, memoryManager, pomodoroManager, touchSensor, toolsController, geminiBrain, sfxSynth, captivePortal, powerManager, personalityManager, alarmManager, cameraManager, meshManager, voiceManager, aiJobQueue, currentState, currentEmotion, timers);
 
 void speakOutLoud(const String& text) {
     String clean = text;
@@ -78,10 +81,12 @@ static unsigned long lastTelemetryMillis = 0;
 static unsigned long alertStartMillis = 0;
 static unsigned long lastTimerSyncMillis = 0;
 static bool bootStabilityCleared = false;
+static bool safeBootActive = false;
 
 static constexpr uint32_t RTC_BOOT_MAGIC = 0xC1B09E01UL;
 RTC_DATA_ATTR uint32_t rtcBootMagic = 0;
 RTC_DATA_ATTR uint8_t  rtcAbnormalResetCount = 0;
+RTC_DATA_ATTR bool rtcSafeBootLatched = false;
 
 BleSettings bleSettings(nvsConfig, powerManager);
 
@@ -150,19 +155,27 @@ void setDeskClockMode(bool active) {
     sendTelemetryPacket();
 }
 
-void cancelActiveTimer() {
-    activeTimer.active = false;
-    activeTimer.durationSec = 0;
-    activeTimer.targetMillis = 0;
-    displayHal.syncTimer(false, 0, 60, "");
-    displayHal.dismissOverlay();
-    if (currentState == STATE_ALERT && !alarmManager.isRinging()) {
-        setRobotState(captivePortal.isActive() ? STATE_PORTAL : STATE_IDLE);
-        setRobotEmotion(EMO_NEUTRAL);
+bool cancelTimer(uint32_t id) {
+    const uint32_t now = millis();
+    if (!timers.cancel(now, id)) return false;
+    const RobotTimer next = timers.next(now);
+    if (next.active) {
+        const unsigned remaining = millisDeadlineReached(now, next.targetMillis) ? 0 :
+                                   (next.targetMillis - now) / 1000U;
+        displayHal.syncTimer(true, remaining, next.durationSec, next.label);
+        serialPrintf("EVT:TIMER=%u,%s\n", remaining, next.label.c_str());
+    } else {
+        displayHal.syncTimer(false, 0, 60, "");
+        displayHal.dismissOverlay();
+        serialWriteLine("EVT:TIMER=0,");
+        serialWriteLine("EVT:WIDGET={\"type\":\"NONE\"}");
     }
-    Serial.println("EVT:TIMER=0,");
-    Serial.println("EVT:WIDGET={\"type\":\"NONE\"}");
     sendTelemetryPacket();
+    return true;
+}
+
+void cancelActiveTimer() {
+    cancelTimer(0);
 }
 
 bool handlePriorityTapAction() {
@@ -233,8 +246,10 @@ void sendTelemetryPacket() {
     doc["led_g"]      = ledController.getG();
     doc["led_b"]      = ledController.getB();
 
-    if (activeTimer.active && activeTimer.targetMillis > millis()) {
-        doc["timer_rem_s"]   = (activeTimer.targetMillis - millis()) / 1000;
+    const uint32_t timerNow = millis();
+    const RobotTimer activeTimer = timers.next(timerNow);
+    if (activeTimer.active && !millisDeadlineReached(timerNow, activeTimer.targetMillis)) {
+        doc["timer_rem_s"]   = (activeTimer.targetMillis - timerNow) / 1000;
         doc["timer_total_s"] = activeTimer.durationSec;
         doc["timer_label"]   = activeTimer.label;
     } else {
@@ -349,11 +364,6 @@ void processSerialCommand(String cmd) {
     if (cmd == "CMD:WAKE") {
         powerManager.registerActivity();
         sfxSynth.play(SFX_WAKE);
-        return;
-    }
-    if (cmd == "CMD:GET_TOKEN") {
-        serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
-        serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
         return;
     }
     if (cmd == "CMD:PET") {
@@ -655,23 +665,8 @@ void processSerialCommand(String cmd) {
         label.trim();
         if (label.length() == 0) label = "Timer";
         seg = constrain(seg, 1, 86400);
-        activeTimer.active = true;
-        activeTimer.durationSec = seg;
-        activeTimer.targetMillis = millis() + (unsigned long)seg * 1000UL;
-        activeTimer.label = label;
-        displayHal.syncTimer(true, seg, seg, label);
-        displayHal.showTimerWidget();
-        Serial.printf("EVT:TIMER=%d,%s\n", seg, label.c_str());
-        JsonDocument wDoc;
-        wDoc["type"]    = "TIMER";
-        wDoc["active"]  = true;
-        wDoc["rem_s"]   = seg;
-        wDoc["total_s"] = seg;
-        wDoc["label"]   = label;
-        String wOut;
-        serializeJson(wDoc, wOut);
-        Serial.printf("EVT:WIDGET=%s\n", wOut.c_str());
-        sendTelemetryPacket();
+        const String result = toolsController.toolDefinirTimer(seg, label);
+        serialPrintf("EVT:LOG=%s\n", result.c_str());
         return;
     }
     if (cmd == "CMD:TIMER_STOP") {
@@ -787,11 +782,6 @@ void processSerialCommand(String cmd) {
         }
         return;
     }
-    if (cmd == "CMD:GET_TOKEN") {
-        serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
-        serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
-        return;
-    }
     if (cmd == "CMD:PET") {
         touchSensor.triggerPetReaction(true);
         return;
@@ -863,6 +853,69 @@ void processSerialCommand(String cmd) {
     Serial.printf("UNKNOWN_CMD:%s\n", cmd.c_str());
 }
 
+String buildSafeBootStatusJson() {
+    JsonDocument status;
+    status["ok"] = true;
+    status["safe_mode"] = true;
+    status["state"] = "IDLE";
+    status["device_id"] = nvsConfig.getDeviceId();
+    status["wifi_ok"] = nvsConfig.isWifiConnected();
+    status["ip"] = WiFi.localIP().toString();
+    status["heap"] = ESP.getFreeHeap();
+    status["psram"] = ESP.getFreePsram();
+    status["abnormal_resets"] = rtcAbnormalResetCount;
+    String body;
+    serializeJson(status, body);
+    return body;
+}
+
+static bool loadSafeBootLatch() {
+    Preferences prefs;
+    if (!prefs.begin("boot-recovery", true)) return false;
+    const bool latched = prefs.getBool("safe", false);
+    prefs.end();
+    return latched;
+}
+
+static bool saveSafeBootLatch(bool latched) {
+    Preferences prefs;
+    if (!prefs.begin("boot-recovery", false)) return false;
+    const bool saved = prefs.putBool("safe", latched) == 1;
+    prefs.end();
+    return saved;
+}
+
+static void handleSafeBootSerial(const String& line) {
+    if (line == "PING") {
+        serialWriteLine("PONG");
+        serialWriteLine("EVT:PONG");
+    } else if (line == "GET:STATUS" || line == "CMD:GET_STATUS") {
+        const String body = buildSafeBootStatusJson();
+        serialPrintf("EVT:TELEMETRY=%s\n", body.c_str());
+    } else if (line == "CMD:SAFE_EXIT") {
+        if (!saveSafeBootLatch(false)) {
+            serialWriteLine("ERR:SAFE_MODE_PERSISTENCE");
+            return;
+        }
+        rtcSafeBootLatched = false;
+        rtcAbnormalResetCount = 0;
+        serialWriteLine("EVT:LOG=[Safe] Reiniciando em modo normal.");
+        Serial.flush();
+        ESP.restart();
+    } else if (line.startsWith("CFG:WIFI=")) {
+        const int separator = line.indexOf('|', 9);
+        if (separator <= 9) {
+            serialWriteLine("ERR:WIFI_CONFIG");
+            return;
+        }
+        nvsConfig.saveWifi(line.substring(9, separator), line.substring(separator + 1));
+        nvsConfig.triggerAsyncReconnect();
+        serialWriteLine("EVT:LOG=[Safe] Configuracao Wi-Fi atualizada.");
+    } else {
+        serialWriteLine("ERR:SAFE_MODE");
+    }
+}
+
 void setup() {
     Serial.setRxBufferSize(SERIAL_RX_BUF_SIZE);
     Serial.begin(SERIAL_BAUD_RATE);
@@ -877,13 +930,21 @@ void setup() {
     if (rtcBootMagic != RTC_BOOT_MAGIC) {
         rtcBootMagic = RTC_BOOT_MAGIC;
         rtcAbnormalResetCount = 0;
+        rtcSafeBootLatched = false;
     }
     if (isAbnormalResetReason(resetReason)) {
         if (rtcAbnormalResetCount < 255) rtcAbnormalResetCount++;
     } else {
         rtcAbnormalResetCount = 0;
     }
-    const bool safeBootMode = (rtcAbnormalResetCount >= 2);
+    const bool savedSafeMode = loadSafeBootLatch();
+    safeBootActive = rtcAbnormalResetCount >= 2 || rtcSafeBootLatched || savedSafeMode;
+    if (safeBootActive) {
+        rtcSafeBootLatched = true;
+        if (!savedSafeMode && !saveSafeBootLatch(true)) {
+            serialWriteLine("EVT:LOG=[Safe] Falha ao gravar persistencia do modo seguro.");
+        }
+    }
 
     Serial.printf("EVT:LOG=Boot motivo=%s resets_anormais=%u heap_livre=%uKB maior_bloco=%uKB psram=%uKB\n",
                   resetReasonToString(resetReason),
@@ -893,11 +954,23 @@ void setup() {
                   (unsigned)(ESP.getFreePsram() / 1024));
 
     nvsConfig.begin();
-    serialPrintf("EVT:DEVICE_TOKEN=%s\n", nvsConfig.getDeviceToken().c_str());
-    serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
+    const uint8_t bootBrightness = safeBootActive ? min(uint8_t{90}, nvsConfig.getTftBrightness())
+                                                  : nvsConfig.getTftBrightness();
+    if (safeBootActive) {
+        displayHal.begin(bootBrightness);
+        setRobotState(STATE_IDLE);
+        displayHal.setNetBadge("SAFE");
+        wifiApiServer.enableDiagnosticOnly();
+        if (nvsConfig.hasWifiCredentials()) nvsConfig.triggerAsyncReconnect();
+        serialWriteLine("EVT:LOG=Modo seguro ativo. Somente diagnostico e configuracao.");
+        return;
+    }
+
+    timers.begin();
+    if (!reminders.begin()) serialWriteLine("EVT:LOG=[Agenda] Lembretes indisponiveis.");
+    GeminiTlsClient::begin();
     bleSettings.releaseBtMemoryIfDisabled();
     ledController.begin();
-    const uint8_t bootBrightness = safeBootMode ? min(uint8_t{90}, nvsConfig.getTftBrightness()) : nvsConfig.getTftBrightness();
     displayHal.begin(bootBrightness);
     audioHal.begin();
     sfxSynth.begin();
@@ -915,13 +988,8 @@ void setup() {
     // Inicia task de animação em segundo plano no Core 1 (deixa Core 0 livre para Wi-Fi e áudio I2S)
     xTaskCreatePinnedToCore(animTask, "AnimTask", 8192, NULL, 1, NULL, 1);
 
-    if (safeBootMode) {
-        Serial.println("EVT:LOG=Modo Seguro ativado apos resets anormais consecutivos: Portal Cativo automatico e BLE adiados.");
-        displayHal.setNetBadge("SAFE");
-        bleSettings.setPortalSuspended(true);
-    } else if (nvsConfig.hasWifiCredentials() && nvsConfig.connectWifi(WIFI_BOOT_CONNECT_TIMEOUT_MS)) {
+    if (nvsConfig.hasWifiCredentials() && nvsConfig.connectWifi(WIFI_BOOT_CONNECT_TIMEOUT_MS)) {
         displayHal.setNetBadge("");
-        wifiApiServer.ensureHttpStarted();
         wifiApiServer.ensureStaServicesStarted();
         bleSettings.setPortalSuspended(false);
     } else {
@@ -959,7 +1027,21 @@ void loop() {
                 serialBuffer[serialPos] = '\0';
                 String line(serialBuffer);
                 serialPos = 0;
-                processSerialCommand(line);
+                line.trim();
+                if (line == "CMD:GET_TLS_FINGERPRINT") {
+                    if (lanTlsIdentity.ensure()) {
+                        serialPrintf("EVT:LAN_PAIR=%s,%s\n", lanTlsIdentity.sha256Fingerprint(),
+                                     nvsConfig.getDeviceToken().c_str());
+                    } else {
+                        serialWriteLine("ERR:TLS_IDENTITY_UNAVAILABLE");
+                    }
+                } else if (line == "CMD:GET_AP_PASS") {
+                    serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
+                } else if (safeBootActive) {
+                    handleSafeBootSerial(line);
+                } else {
+                    processSerialCommand(line);
+                }
             }
         } else if (!serialLineOverflow) {
             if (serialPos < SERIAL_MAX_CMD_LEN && serialPos < sizeof(serialBuffer) - 1) {
@@ -971,30 +1053,34 @@ void loop() {
         }
     }
 
+    if (safeBootActive) {
+        nvsConfig.loopMaintainWifi();
+        wifiApiServer.handleClient();
+        displayHal.update();
+        delay(10);
+        return;
+    }
+
     // 2. Verificação e sincronia de Timers agendados pelo usuário
-    if (activeTimer.active) {
-        unsigned long now = millis();
-        if (now >= activeTimer.targetMillis) {
-            String finishedLabel = activeTimer.label;
-            activeTimer.active = false;
-            activeTimer.durationSec = 0;
-            activeTimer.targetMillis = 0;
-            displayHal.syncTimer(false, 0, 60, "");
-            powerManager.registerActivity();
-            setRobotState(STATE_ALERT);
-            setRobotEmotion(EMO_SURPRISED);
-            sfxSynth.play(SFX_ALERT);
-            alertStartMillis = now;
-            String msg = "Atenção! O seu timer terminou: " + finishedLabel;
-            Serial.println("EVT:TIMER=0,");
-            speakOutLoud(msg);
-            sendTelemetryPacket();
-        } else if ((now - lastTimerSyncMillis) >= 1000UL) {
-            lastTimerSyncMillis = now;
-            int remS = (int)((activeTimer.targetMillis - now) / 1000UL);
-            int totalS = max(1, (int)activeTimer.durationSec);
-            displayHal.syncTimer(true, remS, totalS, activeTimer.label);
-        }
+    const uint32_t timerNow = millis();
+    const RobotTimer due = timers.takeDue(timerNow);
+    if (due.active) {
+        powerManager.registerActivity();
+        setRobotState(STATE_ALERT);
+        setRobotEmotion(EMO_SURPRISED);
+        sfxSynth.play(SFX_ALERT);
+        alertStartMillis = timerNow;
+        serialPrintf("EVT:TIMER_DONE=%lu\n", static_cast<unsigned long>(due.id));
+        speakOutLoud(String("Atencao! O seu timer terminou: ") + due.label);
+        sendTelemetryPacket();
+    }
+    if (due.active || (timerNow - lastTimerSyncMillis) >= 1000UL) {
+        lastTimerSyncMillis = timerNow;
+        const RobotTimer next = timers.next(timerNow);
+        const unsigned remaining = next.active && !millisDeadlineReached(timerNow, next.targetMillis)
+            ? (next.targetMillis - timerNow) / 1000U : 0;
+        displayHal.syncTimer(next.active, remaining, max(1UL, next.durationSec), next.label);
+        if (due.active) serialPrintf("EVT:TIMER=%u,%s\n", remaining, next.label.c_str());
     }
 
     if (currentState == STATE_ALERT && !alarmManager.isRinging() && alertStartMillis > 0 && (millis() - alertStartMillis > 6000)) {
@@ -1006,10 +1092,28 @@ void loop() {
     }
 
     // 3. Sensores, Alarmes, Personalidade, Pomodoro, Sono Inteligente e Portal Cativo
+    static uint32_t lastReminderCheck = 0;
+    if (timerNow - lastReminderCheck >= 1000U) {
+        lastReminderCheck = timerNow;
+        JsonDocument reminderReport;
+        String labels;
+        if (reminders.collectDue(time(nullptr), reminderReport, labels)) {
+            String body;
+            serializeJson(reminderReport, body);
+            serialPrintf("EVT:REMINDERS_DUE=%s\n", body.c_str());
+            powerManager.registerActivity();
+            setRobotState(STATE_ALERT);
+            setRobotEmotion(EMO_SURPRISED);
+            sfxSynth.play(SFX_ALERT);
+            alertStartMillis = timerNow;
+            speakOutLoud(String("Lembretes: ") + labels);
+            sendTelemetryPacket();
+        }
+    }
     touchSensor.update();
     alarmManager.update();
     pomodoroManager.update();
-    powerManager.update(currentState, activeTimer);
+    powerManager.update(currentState, timers.next(millis()));
     personalityManager.update(powerManager.getStage(), captivePortal.isActive() || alarmManager.isRinging() || displayHal.hasActiveCard() || displayHal.isDeskClockActive());
     captivePortal.update();
     cameraManager.update();

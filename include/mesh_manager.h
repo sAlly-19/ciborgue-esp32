@@ -2,6 +2,7 @@
 #define CIBORGUE_MESH_MANAGER_H
 
 #include <Arduino.h>
+#include <algorithm>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <ArduinoJson.h>
@@ -31,6 +32,7 @@ struct MeshPeer {
     String emotion;
     int rssi = 0;
     unsigned long lastSeenMs = 0;
+    bool authenticated = false;
 };
 
 struct PendingMeshDialog {
@@ -88,78 +90,31 @@ private:
         return false;
     }
 
-    static String extractSigBody(JsonObjectConst pkt) {
-        const char* fields[] = {"message", "emotion", "kind", "mode", "topic", "choice"};
-        String out;
-        for (const char* f : fields) {
-            JsonVariantConst v = pkt[f];
-            if (!v.isNull()) {
-                String s = v.as<String>();
-                if (s.length() > 0) {
-                    if (out.length() > 0) out += "|";
-                    out += s;
-                }
-            }
+    static constexpr size_t MaxDatagramBytes = 1400;
+
+    String computeSig(const String& payload) const {
+        const String key = nvs.getMeshKey();
+        if (key.isEmpty() || payload.isEmpty()) return "";
+        const auto* algorithm = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+        unsigned char digest[32];
+        if (!algorithm || mbedtls_md_hmac(algorithm,
+                reinterpret_cast<const unsigned char*>(key.c_str()), key.length(),
+                reinterpret_cast<const unsigned char*>(payload.c_str()), payload.length(),
+                digest) != 0) return "";
+
+        char hex[65];
+        for (size_t i = 0; i < sizeof(digest); ++i) {
+            snprintf(hex + i * 2, 3, "%02x", static_cast<unsigned>(digest[i]));
         }
-        return out;
-    }
-
-    String computeSig(JsonObjectConst pkt) const {
-        String key = nvs.getMeshKey();
-        key.trim();
-        if (key.length() == 0) return "";
-
-        String canonical;
-        canonical.reserve(160);
-        canonical += pkt["type"] | "";
-        canonical += "|";
-        canonical += pkt["msg_id"] | "";
-        canonical += "|";
-        canonical += pkt["from"] | "";
-        canonical += "|";
-        canonical += pkt["to"] | "";
-        canonical += "|";
-        canonical += extractSigBody(pkt);
-
-        const mbedtls_md_info_t* mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-        if (!mdInfo) return "";
-
-        unsigned char hmac[32];
-        if (mbedtls_md_hmac(
-                mdInfo,
-                reinterpret_cast<const unsigned char*>(key.c_str()),
-                key.length(),
-                reinterpret_cast<const unsigned char*>(canonical.c_str()),
-                canonical.length(),
-                hmac) != 0) {
-            return "";
-        }
-
-        char hex[17];
-        for (int i = 0; i < 8; ++i) {
-            snprintf(hex + i * 2, 3, "%02x", hmac[i]);
-        }
-        hex[16] = '\0';
         return String(hex);
     }
 
-    bool verifyPacket(JsonObjectConst pkt) const {
-        String key = nvs.getMeshKey();
-        key.trim();
-        if (key.length() == 0) return true;
-
-        String provided = pkt["sig"] | "";
-        provided.trim();
-        provided.toLowerCase();
-        if (provided.length() != 16) return false;
-
-        String expected = computeSig(pkt);
-        if (expected.length() != 16) return false;
-
+    bool verifyPacket(const String& payload, const String& signature) const {
+        if (signature.length() != 64) return false;
+        const String expected = computeSig(payload);
+        if (expected.length() != 64) return false;
         uint8_t diff = 0;
-        for (int i = 0; i < 16; ++i) {
-            diff |= (uint8_t)(provided.charAt(i) ^ expected.charAt(i));
-        }
+        for (size_t i = 0; i < 64; ++i) diff |= signature[i] ^ expected[i];
         return diff == 0;
     }
 
@@ -179,12 +134,12 @@ private:
         }
     }
 
-    void sendUdpPacket(JsonDocument& doc, const String& targetId = "*", const String& directIp = "") {
+    void sendUdpPacket(JsonDocument& doc, const String& targetId = "*", const String& directIp = "", bool legacyPresence = false) {
         if (!nvs.isWifiConnected()) return;
         ensureUdpStarted();
         if (!udpStarted) return;
 
-        doc["v"] = 1;
+        doc["v"] = 2;
         if (doc["msg_id"].isNull() || String(doc["msg_id"] | "").length() == 0) {
             doc["msg_id"] = generateMsgId();
         }
@@ -195,15 +150,24 @@ private:
             doc["hops"] = 1;
         }
 
-        String sig = computeSig(doc.as<JsonObjectConst>());
-        if (sig.length() > 0) {
-            doc["sig"] = sig;
-        } else {
-            doc.remove("sig");
-        }
-
+        String body;
+        serializeJson(doc, body);
+        const String signature = computeSig(body);
+        const bool hello = String(doc["type"] | "") == "HELLO";
         String payload;
-        serializeJson(doc, payload);
+        if (signature.isEmpty() || legacyPresence) {
+            if (!hello) return;
+            doc["v"] = 1;
+            serializeJson(doc, payload);
+            doc["v"] = 2;
+        } else {
+            JsonDocument envelope;
+            envelope["v"] = 2;
+            envelope["payload"] = body;
+            envelope["sig"] = signature;
+            serializeJson(envelope, payload);
+        }
+        if (payload.length() > MaxDatagramBytes) return;
 
         // Marca o proprio msg_id como visto antes do broadcast para evitar loop em multicast/broadcast
         markOrCheckSeen(doc["msg_id"] | "");
@@ -245,16 +209,14 @@ private:
         }
     }
 
-    void upsertPeer(JsonObjectConst pkt, const String& senderIp) {
+    void upsertPeer(JsonObjectConst pkt, const String& senderIp, bool authenticated) {
         String id = pkt["from"] | "";
         id.trim();
         if (id.length() == 0 || id == nvs.getDeviceId()) return;
 
         String name = pkt["name"] | (pkt["from_name"] | id);
         String room = pkt["room"] | "LAN";
-        String ip = pkt["ip"] | "";
-        ip.trim();
-        if (ip.length() == 0) ip = senderIp;
+        const String& ip = senderIp;
         String st = pkt["state"] | "IDLE";
         String emo = pkt["emotion"] | "NEUTRAL";
         int rssi = pkt["rssi"] | 0;
@@ -263,6 +225,9 @@ private:
         bool changed = false;
         for (auto& p : peers) {
             if (p.id == id) {
+                if (p.authenticated && !authenticated) return;
+                changed = p.authenticated != authenticated;
+                p.authenticated = authenticated;
                 if (p.name != name || p.room != room || p.ip != ip || p.state != st || p.emotion != emo) {
                     changed = true;
                 }
@@ -279,10 +244,17 @@ private:
         }
 
         if ((int)peers.size() >= MESH_MAX_PEERS) {
-            peers.erase(peers.begin());
+            auto victim = std::find_if(peers.begin(), peers.end(),
+                                       [](const MeshPeer& p) { return !p.authenticated; });
+            if (victim == peers.end()) {
+                if (!authenticated) return;
+                victim = peers.begin();
+            }
+            peers.erase(victim);
         }
         MeshPeer peer;
         peer.id = id;
+        peer.authenticated = authenticated;
         peer.name = name;
         peer.room = room;
         peer.ip = ip;
@@ -430,25 +402,24 @@ private:
         }
     }
 
-    void handleIncomingPacket(JsonObjectConst pkt, const String& senderIp) {
+    void handleIncomingPacket(JsonObjectConst pkt, const String& senderIp, bool authenticated) {
         String src = pkt["from"] | "";
         src.trim();
         if (src.length() == 0 || src == nvs.getDeviceId()) return;
 
-        if (!verifyPacket(pkt)) {
-            Serial.printf("EVT:LOG=[Mesh] Pacote de '%s' rejeitado por falha na chave LAN.\n", src.c_str());
+        String ptype = pkt["type"] | "";
+        ptype.toUpperCase();
+        if (!authenticated) {
+            if (ptype == "HELLO") upsertPeer(pkt, senderIp, false);
             return;
         }
 
-        String msgId = pkt["msg_id"] | "";
-        if (markOrCheckSeen(msgId)) return;
-
-        String ptype = pkt["type"] | "";
-        ptype.toUpperCase();
+        const String msgId = pkt["msg_id"] | "";
+        if (msgId.isEmpty() || markOrCheckSeen(msgId)) return;
         String target = pkt["to"] | "*";
 
         if (ptype == "HELLO") {
-            upsertPeer(pkt, senderIp);
+            upsertPeer(pkt, senderIp, true);
             bool isReply = pkt["reply"] | false;
             unsigned long now = millis();
             if (!isReply && (now - lastHelloReplyMs >= 2000UL)) {
@@ -520,6 +491,9 @@ public:
             pkt["reply"] = true;
         }
         sendUdpPacket(pkt, "*", directIp);
+        if (!isReply && nvs.getMeshKey().length() > 0) {
+            sendUdpPacket(pkt, "*", directIp, true);
+        }
         lastHelloSentMs = millis();
     }
 
@@ -539,6 +513,7 @@ public:
             o["state"] = p.state;
             o["emotion"] = p.emotion;
             o["rssi"] = p.rssi;
+            o["authenticated"] = p.authenticated;
         }
         String out;
         serializeJson(doc, out);
@@ -562,6 +537,20 @@ public:
         if (action == "discover") {
             broadcastHello();
             return String("Varredura Multi-Ciborgue enviada (") + String(peers.size()) + " peer(s) na LAN).";
+        }
+
+        if (nvs.getMeshKey().isEmpty()) {
+            okOut = false;
+            return "Configure a chave da malha antes de enviar comandos.";
+        }
+        if (target != "*" && !isTargetForMe(target)) {
+            auto peer = std::find_if(peers.begin(), peers.end(), [&target](const MeshPeer& p) {
+                return p.id.equalsIgnoreCase(target) || p.name.equalsIgnoreCase(target);
+            });
+            if (peer != peers.end() && !peer->authenticated) {
+                okOut = false;
+                return "Peer legado: apenas presenca.";
+            }
         }
 
         if (msgId.length() > 0 && markOrCheckSeen(msgId)) {
@@ -690,13 +679,28 @@ public:
             for (int i = 0; i < 4; ++i) {
                 int pktSize = udp.parsePacket();
                 if (pktSize <= 0) break;
-                char buf[1024];
-                int len = udp.read(buf, sizeof(buf) - 1);
-                if (len <= 0) continue;
-                buf[len] = '\0';
+                char buf[MaxDatagramBytes + 1];
+                if (static_cast<size_t>(pktSize) > MaxDatagramBytes) {
+                    udp.flush();
+                    continue;
+                }
+                const int len = udp.read(buf, pktSize);
+                if (len != pktSize) continue;
                 JsonDocument doc;
-                if (!deserializeJson(doc, buf) && doc.is<JsonObject>()) {
-                    handleIncomingPacket(doc.as<JsonObjectConst>(), udp.remoteIP().toString());
+                if (deserializeJson(doc, buf, len) || !doc.is<JsonObject>()) continue;
+                const String sender = udp.remoteIP().toString();
+                if ((doc["v"] | 1) != 2) {
+                    handleIncomingPacket(doc.as<JsonObjectConst>(), sender, false);
+                    continue;
+                }
+                const String payload = doc["payload"] | "";
+                const String signature = doc["sig"] | "";
+                if (!verifyPacket(payload, signature)) continue;
+
+                JsonDocument packet;
+                if (!deserializeJson(packet, payload) && packet.is<JsonObject>() &&
+                    (packet["v"] | 0) == 2) {
+                    handleIncomingPacket(packet.as<JsonObjectConst>(), sender, true);
                 }
             }
         }

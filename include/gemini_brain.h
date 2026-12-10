@@ -3,7 +3,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include "gemini_tls.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -31,7 +31,6 @@ private:
     SfxSynth& sfx;
     PersonalityManager& personality;
     std::vector<ChatMessage> history;
-    WiFiClientSecure tlsClient;
     int preferredModelIdx = 0;
     String lastReplyText = "Ciborgue Pronto";
     int consecutiveTransportFails = 0;
@@ -94,8 +93,11 @@ private:
         if (!tlsGuard.acquired()) {
             return -1;
         }
-        WiFiClientSecure localTls;
-        localTls.setInsecure();
+        if (!GeminiTlsClient::clockReady()) {
+            Serial.println("EVT:LOG=[Gemini] Aguardando sincronizacao do relogio para TLS.");
+            return -1;
+        }
+        GeminiTlsClient localTls;
         localTls.setTimeout(max((uint32_t)6, (uint32_t)(readTimeoutMs / 1000UL + 2UL)));
 
         HTTPClient https;
@@ -355,9 +357,7 @@ private:
 public:
     GeminiBrain(NvsConfigManager& n, MemoryManager& m, ToolsController& t,
                 OfflineCommandEngine& off, SfxSynth& s, PersonalityManager& pm)
-        : nvs(n), memory(m), tools(t), offlineEngine(off), sfx(s), personality(pm) {
-        tlsClient.setInsecure();
-    }
+        : nvs(n), memory(m), tools(t), offlineEngine(off), sfx(s), personality(pm) {}
 
     bool isCircuitOpen() const {
         return circuitOpenUntil > 0 && (long)(millis() - circuitOpenUntil) < 0;

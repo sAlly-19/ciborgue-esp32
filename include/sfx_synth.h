@@ -358,9 +358,21 @@ public:
     SfxSynth(AudioHAL& a, NvsConfigManager& n) : audio(a), nvs(n) {}
 
     void begin() {
+        if (!audio.isTxReady() || sfxTaskHandle) return;
         sfxQueue = xQueueCreate(6, sizeof(SfxRequest));
-        xTaskCreatePinnedToCore(sfxTaskEntry, "SfxTask", 4096, this, 2, &sfxTaskHandle, 0);
+        if (!sfxQueue) {
+            serialWriteLine("ERR:SFX_QUEUE");
+            return;
+        }
+        if (xTaskCreatePinnedToCore(sfxTaskEntry, "SfxTask", 4096, this, 2,
+                                   &sfxTaskHandle, 0) != pdPASS) {
+            vQueueDelete(sfxQueue);
+            sfxQueue = nullptr;
+            serialWriteLine("ERR:SFX_TASK");
+        }
     }
+
+    bool isReady() const { return sfxQueue && sfxTaskHandle; }
 
     bool play(SfxKind kind, float gainScale = 1.0f) {
         if (!sfxQueue || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) return false;

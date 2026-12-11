@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <atomic>
 #include <esp_heap_caps.h>
 #include <stdarg.h>
 #include <freertos/FreeRTOS.h>
@@ -10,7 +11,7 @@
 
 static SemaphoreHandle_t gSerialMux = nullptr;
 static SemaphoreHandle_t gTlsNetMux = nullptr;
-static volatile bool gTelemetryPending = false;
+static std::atomic<bool> gTelemetryPending{false};
 
 #ifndef CIBORGUE_PSRAM_JSON_ALLOCATOR_DEFINED
 #define CIBORGUE_PSRAM_JSON_ALLOCATOR_DEFINED
@@ -94,7 +95,7 @@ inline void serialPrintf(const char* fmt, ...) {
 }
 
 inline void requestTelemetryPacket() {
-    gTelemetryPending = true;
+    gTelemetryPending.store(true);
 }
 
 #endif // CIBORGUE_SERIAL_IO_H

@@ -318,6 +318,7 @@ private:
     String camBadge = "AO VIVO";
     String camCaption = "";
     String camStatusText = "AGUARDANDO FRAME DA CAMERA...";
+    uint32_t cameraViewEpoch = 0;
     bool camFrameReady = false;
 
     float lipAmp = 0.0f;
@@ -606,6 +607,15 @@ private:
             canvas.fillRoundRect(px + 11, 22, fw, 2, 1, accent);
         }
         (void)now;
+    }
+
+    void drawAlarmIndicator() {
+        const int x = FACE_SCREEN_W - 72;
+        canvas.fillRoundRect(x, 6, 65, 18, 5, 0xFD20);
+        canvas.setTextColor(TFT_BLACK, 0xFD20);
+        canvas.setTextSize(1);
+        canvas.setCursor(x + 14, 11);
+        canvas.print("ALARME");
     }
 
     static bool parseJpegDimensions(const uint8_t* data, size_t len, uint16_t& wOut, uint16_t& hOut) {
@@ -1614,8 +1624,6 @@ public:
         alarmRinging = true;
         alarmTimeStr = hhmm;
         alarmLabel = label;
-        activeWidget = WIDGET_ALARM_RING;
-        widgetUntilMs = 0;
         unlockState();
     }
 
@@ -1669,8 +1677,9 @@ public:
         unlockState();
     }
 
-    void showCameraLoading(const String& label, const String& badge, const String& caption, unsigned long durMs = CAM_VIEW_DEFAULT_TIMEOUT_MS) {
+    void showCameraLoading(const String& label, const String& badge, const String& caption, unsigned long durMs, uint32_t epoch) {
         lockState();
+        cameraViewEpoch = epoch;
         camLabel = label;
         camBadge = badge;
         camCaption = caption;
@@ -1688,9 +1697,7 @@ public:
         unlockState();
     }
 
-    bool updateCameraFrame(const uint8_t* jpgData, size_t jpgLen,
-                           const String& label, const String& badge, const String& caption,
-                           unsigned long durMs) {
+    bool updateCameraFrame(const uint8_t* jpgData, size_t jpgLen, uint32_t epoch) {
         bool decodedOk = false;
 #if ENABLE_PHYSICAL_DISPLAY
         if (camSpriteReady && jpgData && jpgLen >= 4) {
@@ -1723,13 +1730,9 @@ public:
         (void)jpgLen;
 #endif
         lockState();
-        camLabel = label;
-        camBadge = badge;
-        camCaption = caption;
-        camFrameReady = decodedOk;
-        activeWidget = WIDGET_CAMERA;
-        widgetDurationMs = durMs;
-        widgetUntilMs = millis() + durMs;
+        if (activeWidget == WIDGET_CAMERA && cameraViewEpoch == epoch) {
+            camFrameReady = decodedOk;
+        }
         unlockState();
         return decodedOk;
     }
@@ -1864,11 +1867,18 @@ public:
             activeWidget = WIDGET_NONE;
             widgetUntilMs = 0;
         }
-        curW = alarmRinging ? WIDGET_ALARM_RING : activeWidget;
+        const bool showFullAlarm = alarmRinging && activeWidget == WIDGET_NONE &&
+            !deskClockActive && !pomoActive && !timerActive && state == STATE_IDLE;
+        curW = showFullAlarm ? WIDGET_ALARM_RING : activeWidget;
         wUntil = widgetUntilMs; wDur = max(1UL, widgetDurationMs);
         dClock = deskClockActive; aRing = alarmRinging;
         cTime = clockTime; cDate = clockDate; cWd = clockWeekday;
-        wc = weatherCache; tTitles = taskTitles; tDone = taskDone;
+        if (curW == WIDGET_WEATHER || curW == WIDGET_DESK_CLOCK ||
+            (curW == WIDGET_NONE && deskClockActive)) wc = weatherCache;
+        if (curW == WIDGET_TASKS) {
+            tTitles = taskTitles;
+            tDone = taskDone;
+        }
         dCnt = taskDoneCount; tCnt = taskTotalCount;
         hasPomo = pomoActive; isFocus = pomoIsFocus; pRem = pomoRemS; pTot = pomoTotalS; pGoal = pomoGoal;
         hasTmr = timerActive; tRem = timerRemS; tTot = timerTotalS; tLbl = timerLabel;
@@ -1898,6 +1908,7 @@ public:
                             ps, mLbl, aTime, aLbl, aHint, pcAct, pcPrm,
                             icFrom, icMsg, mgTitle, mgLine1, mgLine2,
                             epDir, epStartMs, cLabel, cBadge, cCaption, cStatus, cReady);
+            if (aRing && effective != WIDGET_ALARM_RING) drawAlarmIndicator();
             canvas.endWrite();
             pushCanvasViaSpi();
             xSemaphoreGive(tftMux);
@@ -1953,6 +1964,7 @@ public:
                               centerY - tiltY, centerY + tiltY, now);
         shiftFaceVertically(breathY);
         drawTopPill(now, hasPomo, isFocus, pRem, pTot, hasTmr, tRem, tTot, badge);
+        if (aRing) drawAlarmIndicator();
 
         canvas.endWrite();
         const uint32_t transferStartUs = micros();

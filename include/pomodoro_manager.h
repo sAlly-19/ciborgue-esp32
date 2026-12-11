@@ -74,7 +74,7 @@ public:
         display.setEmotion(EMO_NEUTRAL);
         display.syncPomodoro(true, true, focusDurationSec, focusDurationSec, goalLabel);
         display.showPomodoroWidget();
-        led.setCustomColor(0, 140, 255, LED_MODE_PULSE);
+        led.setPomodoroColor(0, 140, 255, LED_MODE_PULSE);
         sfx.play(SFX_POMO_FOCUS);
         Serial.println("EVT:EMOTION=NEUTRAL");
         emitStatusPacket(true);
@@ -89,7 +89,7 @@ public:
         }
         phase = POMO_INACTIVE;
         display.syncPomodoro(false, true, 0, 1500, goalLabel);
-        led.setStateMode();
+        led.clearPomodoroColor();
         emitStatusPacket(false);
         return "Modo Pomodoro encerrado.";
     }
@@ -127,7 +127,7 @@ public:
                 display.syncPomodoro(true, false, breakDurationSec, breakDurationSec, goalLabel);
                 display.showPomodoroWidget();
                 personality.onPomodoroCompleted();
-                led.setCustomColor(0, 255, 140, LED_MODE_RAINBOW);
+                led.setPomodoroColor(0, 255, 140, LED_MODE_RAINBOW);
                 sfx.play(SFX_POMO_BREAK);
                 emitStatusPacket(true);
 
@@ -141,7 +141,7 @@ public:
                 phase = POMO_INACTIVE;
                 setRobotEmotion(EMO_WINK);
                 display.syncPomodoro(false, true, 0, 1500, goalLabel);
-                led.setStateMode();
+                led.clearPomodoroColor();
                 sfx.play(SFX_HAPPY);
                 emitStatusPacket(true);
 

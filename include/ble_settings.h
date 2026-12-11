@@ -32,7 +32,11 @@ class BleSettings final : private BLECharacteristicCallbacks,
     std::atomic<bool> portalSuspended{false};
     std::atomic<uint32_t> cached{0};
     bool btMemReleased = false;
+    bool serviceReady = false;
     uint32_t pin = 0;
+    Packet staged{};
+    bool hasStagedSettings = false;
+    uint32_t lastWriteAt = 0;
 
     void refresh() {
         cached.store(uint32_t(nvs.getTftBrightness()) |
@@ -110,19 +114,36 @@ public:
         security.setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
 
         server = BLEDevice::createServer();
+        if (!server) {
+            Serial.println("ERR:BLE_SERVER");
+            return;
+        }
         server->setCallbacks(this);
         auto* service = server->createService("6c730001-18af-4d4f-9bdc-c034e99e1400");
+        if (!service) {
+            Serial.println("ERR:BLE_SERVICE");
+            return;
+        }
         auto* characteristic = service->createCharacteristic(
             "6c730002-18af-4d4f-9bdc-c034e99e1400",
             BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
+        if (!characteristic) {
+            Serial.println("ERR:BLE_CHARACTERISTIC");
+            return;
+        }
         characteristic->setAccessPermissions(ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM);
         characteristic->setCallbacks(this);
         refresh();
         service->start();
 
         auto* advertising = BLEDevice::getAdvertising();
+        if (!advertising) {
+            Serial.println("ERR:BLE_ADVERTISING");
+            return;
+        }
         advertising->addServiceUUID(service->getUUID());
         advertising->setScanResponse(true);
+        serviceReady = true;
         acceptWrites.store(true);
         advertising->start();
         Serial.println("EVT:LOG=BLE GATT iniciado e anunciando (Ciborgue).");
@@ -132,6 +153,7 @@ public:
         const bool wasSuspended = portalSuspended.exchange(suspended);
         if (suspended) {
             acceptWrites.store(false);
+            hasStagedSettings = false;
             if (server) {
                 BLEDevice::stopAdvertising();
                 xQueueReset(pending);
@@ -145,7 +167,7 @@ public:
         }
 
         if (!nvs.isBleEnabled()) return;
-        acceptWrites.store(true);
+        acceptWrites.store(serviceReady);
         if (!server) {
             begin();
         } else if (wasSuspended && !isConnected()) {
@@ -158,7 +180,7 @@ public:
         const bool alreadyEnabled = nvs.isBleEnabled();
         nvs.saveBleEnabled(enabled);
         const bool suspended = portalSuspended.load();
-        acceptWrites.store(enabled && !suspended);
+        acceptWrites.store(enabled && !suspended && serviceReady);
         if (enabled) {
             if (btMemReleased) {
                 Serial.println("EVT:LOG=BLE salvo na NVS; reinicie o Ciborgue para iniciar o Bluetooth.");
@@ -168,6 +190,7 @@ public:
             if (!server) begin();
             else if (!alreadyEnabled && !isConnected()) BLEDevice::startAdvertising();
         } else if (server) {
+            hasStagedSettings = false;
             BLEDevice::stopAdvertising();
             xQueueReset(pending);
             const uint16_t id = connection.load();
@@ -176,23 +199,29 @@ public:
     }
 
     void update() {
-        if (!server) return;
+        if (!serviceReady) return;
         const bool shouldAdvertise = advertiseAgain.exchange(false);
         if (!nvs.isBleEnabled() || portalSuspended.load()) {
+            hasStagedSettings = false;
             xQueueReset(pending);
             return;
         }
         if (shouldAdvertise && !isConnected()) BLEDevice::startAdvertising();
-        Packet packet;
-        if (xQueueReceive(pending, &packet, 0) == pdTRUE) {
-            power.setDisplayBrightness(packet.brightness);
-            if (packet.volume != nvs.getSfxVolume()) nvs.saveSfxVolume(packet.volume);
-            if (bool(packet.muted) != nvs.isSfxMuted()) nvs.saveSfxMuted(packet.muted);
-            if (bool(packet.idleChirps) != nvs.isSfxIdleEnabled()) nvs.saveSfxIdleEnabled(packet.idleChirps);
+        if (xQueueReceive(pending, &staged, 0) == pdTRUE) {
+            hasStagedSettings = true;
+            lastWriteAt = millis();
+        }
+        if (hasStagedSettings && millis() - lastWriteAt >= 500UL) {
+            hasStagedSettings = false;
+            power.setDisplayBrightness(staged.brightness);
+            if (staged.volume != nvs.getSfxVolume()) nvs.saveSfxVolume(staged.volume);
+            if (bool(staged.muted) != nvs.isSfxMuted()) nvs.saveSfxMuted(staged.muted);
+            if (bool(staged.idleChirps) != nvs.isSfxIdleEnabled()) nvs.saveSfxIdleEnabled(staged.idleChirps);
         }
         refresh();
     }
 
     bool isConnected() const { return connection.load() != disconnected; }
+    bool isReady() const { return serviceReady && acceptWrites.load(); }
     uint32_t getPin() const { return pin; }
 };

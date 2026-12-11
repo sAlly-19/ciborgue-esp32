@@ -22,12 +22,32 @@ private:
     CaptivePortalManager& portal;
     ToolsController& tools;
 
+    enum class PendingAction { None, ClearTasks, ClearMemories };
+    struct PendingConfirmation {
+        PendingAction action = PendingAction::None;
+        String source;
+        String code;
+        uint32_t startedAt = 0;
+    } confirmation;
+
+    String proposeConfirmation(PendingAction action, const String& source, const char* description) {
+        char code[9];
+        snprintf(code, sizeof(code), "%08lx", static_cast<unsigned long>(esp_random()));
+        confirmation.action = action;
+        confirmation.source = source;
+        confirmation.code = code;
+        confirmation.startedAt = millis();
+        return String("Entendi: ") + description + ". Envie 'confirmar " + code +
+            "' em ate 8 segundos ou digite 'cancelar'.";
+    }
+
     static int extractFirstInt(const String& s, int fallback) {
         int val = 0;
         bool found = false;
         for (size_t i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c >= '0' && c <= '9') {
+                if (val > 1000000) return fallback;
                 val = val * 10 + (c - '0');
                 found = true;
             } else if (found) {
@@ -45,6 +65,7 @@ private:
         for (size_t i = 0; i < s.length() && count < 2; i++) {
             char c = s.charAt(i);
             if (c >= '0' && c <= '9') {
+                if (cur > 1000000) return false;
                 cur = cur * 10 + (c - '0');
                 inNum = true;
             } else if (inNum) {
@@ -65,6 +86,12 @@ private:
     static bool containsWord(const String& padded, const char* word) {
         String needle = String(" ") + word + " ";
         return padded.indexOf(needle) >= 0;
+    }
+
+    static bool isNonCommand(const String& text) {
+        const String padded = " " + text + " ";
+        return containsWord(padded, "nao") || text.startsWith("como ") ||
+            text.startsWith("o que ") || text.startsWith("por que ") || text.startsWith("se ");
     }
 
     static bool detectColorAndEffect(const String& norm, String& colorOut, String& effectOut) {
@@ -376,12 +403,41 @@ public:
     bool tryFastPath(const String& userPrompt, String& replyOut) {
         if (!nvs.isFastPathEnabled()) return false;
         String norm = normalizePtBr(userPrompt);
+        if (isNonCommand(norm)) return false;
         if (norm.length() == 0 || norm.length() > 64) return false;
         return tryDirectCommands(norm, replyOut);
     }
 
-    String handleOffline(const String& userPrompt) {
+    bool resolveOfflineConfirmation(const String& prompt, const String& source, String& reply) {
+        const String command = normalizePtBr(prompt);
+        if (command.startsWith("confirmar ")) {
+            if (confirmation.action == PendingAction::None || confirmation.source != source ||
+                millis() - confirmation.startedAt >= 8000UL ||
+                command != "confirmar " + confirmation.code) {
+                if (confirmation.source == source) confirmation = PendingConfirmation{};
+                reply = "Confirmacao invalida ou expirada.";
+                return true;
+            }
+            const PendingAction action = confirmation.action;
+            confirmation = PendingConfirmation{};
+            reply = action == PendingAction::ClearTasks
+                ? tools.toolGerenciarTarefas("limpar", "", 0)
+                : tools.toolSalvarMemoria("limpar", "");
+            return true;
+        }
+        if (confirmation.action != PendingAction::None && confirmation.source == source) {
+            confirmation = PendingConfirmation{};
+            if (command == "cancelar") {
+                reply = "Solicitacao cancelada.";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    String handleOffline(const String& userPrompt, const String& source) {
         String norm = normalizePtBr(userPrompt);
+        if (isNonCommand(norm)) return "Informe qual acao voce quer executar.";
         String directReply;
         if (tryDirectCommands(norm, directReply)) {
             return directReply;
@@ -394,7 +450,9 @@ public:
             }
             if (norm.indexOf("remover") >= 0 || norm.indexOf("apagar") >= 0 ||
                 norm.indexOf("excluir") >= 0 || norm.indexOf("deletar") >= 0) {
-                return tools.toolGerenciarAlarmes("remover", 0, 0, "", "", extractFirstInt(norm, 1));
+                const int id = extractFirstInt(norm, 0);
+                if (id <= 0) return "Informe o ID do alarme que deseja remover.";
+                return tools.toolGerenciarAlarmes("remover", 0, 0, "", "", id);
             }
             if (norm.indexOf("minuto") < 0 && norm.indexOf("segundo") < 0 && norm.indexOf("daqui") < 0) {
                 int hh = 7, mm = 0;
@@ -408,10 +466,12 @@ public:
         }
         if (norm.indexOf("timer") >= 0 || norm.indexOf("alarme") >= 0 ||
             norm.indexOf("despertador") >= 0 || norm.indexOf("cronometro") >= 0) {
-            int val = extractFirstInt(norm, 10);
+            int val = extractFirstInt(norm, 0);
+            if (val <= 0 || val > 86400) return "Informe uma duracao valida para o timer.";
             int seg = val;
             if (norm.indexOf("minuto") >= 0 || norm.indexOf(" min") >= 0) seg = val * 60;
             else if (norm.indexOf("hora") >= 0) seg = val * 3600;
+            if (seg > 86400) return "Informe uma duracao de ate 24 horas.";
             return tools.toolDefinirTimer(seg, "Timer Offline");
         }
 
@@ -440,7 +500,7 @@ public:
         // 4. Tarefas NVS
         if (norm.indexOf("tarefa") >= 0) {
             if (norm.indexOf("limpar") >= 0) {
-                return tools.toolGerenciarTarefas("limpar", "", 0);
+                return proposeConfirmation(PendingAction::ClearTasks, source, "apagar todas as tarefas");
             }
             if (norm.indexOf("concluir") >= 0 || norm.indexOf("completar") >= 0 || norm.indexOf("finalizar") >= 0) {
                 int id = extractFirstInt(norm, 0);
@@ -466,7 +526,7 @@ public:
         String memoryReply;
         if (memory.handleConversationMemory(userPrompt, memoryReply)) return memoryReply;
         if (norm.indexOf("esquecer memorias") >= 0 || norm.indexOf("limpar memorias") >= 0) {
-            return tools.toolSalvarMemoria("limpar", "");
+            return proposeConfirmation(PendingAction::ClearMemories, source, "apagar todas as memorias");
         }
 
         // 6. Saudações offline amigáveis

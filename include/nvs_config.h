@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
 #include <WiFi.h>
 #include <esp_system.h>
 #include <lwip/dns.h>
@@ -10,12 +11,121 @@
 #include <time.h>
 #include "config.h"
 #include "robot_types.h"
+#include "state_storage.h"
 
 class NvsConfigManager {
 private:
     Preferences prefs;
     String wifiSsid;
     String wifiPass;
+    struct WifiProfile { String ssid; String password; };
+    static constexpr size_t wifiProfileCapacity = 5;
+    WifiProfile wifiProfiles[wifiProfileCapacity];
+    size_t wifiProfileCount = 0;
+    size_t nextWifiProfile = 0;
+    WifiProfile pendingWifi;
+    String pendingReplacement;
+    uint32_t wifiStageAt = 0;
+    bool wifiTrialStarted = false;
+    const char* wifiConfigResult = "idle";
+
+    bool persistWifiProfiles(const WifiProfile* profiles, size_t count) {
+        JsonDocument doc;
+        JsonArray list = doc.to<JsonArray>();
+        for (size_t i = 0; i < count; ++i) {
+            JsonObject item = list.add<JsonObject>();
+            item["ssid"] = profiles[i].ssid;
+            item["password"] = profiles[i].password;
+        }
+        return storeStateJson("ciborgue", "wifi_profiles", doc);
+    }
+
+    void loadWifiProfiles() {
+        JsonDocument doc;
+        if (!deserializeJson(doc, prefs.getString("wifi_profiles", ""))) {
+            for (JsonObjectConst item : doc.as<JsonArrayConst>()) {
+                if (wifiProfileCount == wifiProfileCapacity) break;
+                const String ssid = item["ssid"] | "";
+                if (ssid.isEmpty()) continue;
+                wifiProfiles[wifiProfileCount++] = {ssid, item["password"] | ""};
+            }
+        }
+        if (!wifiProfileCount && wifiSsid.length()) {
+            wifiProfiles[wifiProfileCount++] = {wifiSsid, wifiPass};
+        }
+        if (wifiProfileCount) {
+            wifiSsid = wifiProfiles[0].ssid;
+            wifiPass = wifiProfiles[0].password;
+        }
+    }
+
+    int findWifiProfile(const String& ssid) const {
+        for (size_t i = 0; i < wifiProfileCount; ++i) {
+            if (wifiProfiles[i].ssid == ssid) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    void beginNextWifiProfile() {
+        if (!wifiProfileCount) return;
+        const WifiProfile& profile = wifiProfiles[nextWifiProfile];
+        nextWifiProfile = (nextWifiProfile + 1) % wifiProfileCount;
+        WiFi.setAutoReconnect(false);
+        WiFi.begin(profile.ssid.c_str(), profile.password.c_str());
+    }
+
+    bool rememberWifiProfile(const WifiProfile& profile, int replacedIndex) {
+        WifiProfile profiles[wifiProfileCapacity];
+        size_t count = 1;
+        profiles[0] = profile;
+        for (size_t i = 0; i < wifiProfileCount && count < wifiProfileCapacity; ++i) {
+            if (static_cast<int>(i) != replacedIndex && wifiProfiles[i].ssid != profile.ssid) {
+                profiles[count++] = wifiProfiles[i];
+            }
+        }
+        if (!persistWifiProfiles(profiles, count)) return false;
+        for (size_t i = 0; i < count; ++i) wifiProfiles[i] = profiles[i];
+        wifiProfileCount = count;
+        wifiSsid = profile.ssid;
+        wifiPass = profile.password;
+        nextWifiProfile = 0;
+        return true;
+    }
+
+    void maintainWifiTrial(uint32_t now) {
+        if (!wifiTrialStarted) {
+            if (now - wifiStageAt < 1000UL) return;
+            wifiStageAt = now;
+            wifiTrialStarted = true;
+            staProbeStopAt = 0;
+            WiFi.persistent(false);
+            WiFi.setAutoReconnect(false);
+            WiFi.disconnect(false, false);
+            WiFi.mode(portalActiveFlag ? WIFI_AP_STA : WIFI_STA);
+            WiFi.begin(pendingWifi.ssid.c_str(), pendingWifi.password.c_str());
+            return;
+        }
+        if (isWifiConnected() && WiFi.SSID() == pendingWifi.ssid) {
+            wifiConfigResult = rememberWifiProfile(pendingWifi, findWifiProfile(pendingReplacement))
+                ? "saved" : "storage_error";
+        } else if (now - wifiStageAt >= WIFI_BOOT_CONNECT_TIMEOUT_MS) {
+            wifiConfigResult = "connection_failed";
+        } else {
+            return;
+        }
+        pendingWifi = WifiProfile{};
+        pendingReplacement = "";
+        wifiTrialStarted = false;
+        lastWifiConnected = false;
+        lastWifiAttempt = now;
+        if (strcmp(wifiConfigResult, "saved") != 0) {
+            WiFi.disconnect(false, false);
+            nextWifiProfile = 0;
+            beginNextWifiProfile();
+        }
+        Serial.printf("EVT:WIFI_CONFIG=%s\n", wifiConfigResult);
+    }
+
     String geminiKey;
     String defaultCity;
 
@@ -46,17 +156,6 @@ private:
         return out;
     }
 
-    static String generateRandomApPassword(size_t len = 10) {
-        static const char ALPHABET[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
-        const size_t alphaLen = sizeof(ALPHABET) - 1U;
-        String out;
-        out.reserve(len);
-        for (size_t i = 0; i < len; ++i) {
-            out += ALPHABET[esp_random() % alphaLen];
-        }
-        return out;
-    }
-
     bool ntpConfigured          = false;
     bool portalActiveFlag       = false;
     bool portalManualFlag       = false;
@@ -81,6 +180,8 @@ public:
         prefs.begin("ciborgue", false);
         wifiSsid        = prefs.getString("wifi_ssid", "");
         wifiPass        = prefs.getString("wifi_pass", "");
+        loadWifiProfiles();
+        WiFi.persistent(false);
         geminiKey       = prefs.getString("gemini_key", "");
         defaultCity     = prefs.getString("city", "Sao Paulo");
         tftBrightness   = prefs.getUChar("tft_bri", TFT_AWAKE_BRIGHTNESS);
@@ -111,22 +212,26 @@ public:
             deviceToken = generateRandomHex(32);
             prefs.putString("api_token", deviceToken);
         }
-        if (apPassword.length() < 8) {
-            apPassword = generateRandomApPassword(10);
-            prefs.putString("ap_pass", apPassword);
-        }
+        if (apPassword.length() < 8) apPassword = "12345678";
         prefs.end();
     }
 
-    void saveWifi(const String& ssid, const String& pass) {
-        wifiSsid = ssid;
-        wifiPass = pass;
-        wifiSsid.trim();
-        wifiPass.trim();
-        prefs.begin("ciborgue", false);
-        prefs.putString("wifi_ssid", wifiSsid);
-        prefs.putString("wifi_pass", wifiPass);
-        prefs.end();
+    const char* stageWifi(const String& ssid, const String& password, const String& replace = "") {
+        if (pendingWifi.ssid.length()) return "busy";
+        if (!ssid.length() || ssid.length() > 32 || password.length() > 64) return "invalid";
+        if (findWifiProfile(ssid) < 0 && wifiProfileCount == wifiProfileCapacity &&
+            findWifiProfile(replace) < 0) return "choose_profile";
+        pendingWifi = {ssid, password};
+        pendingReplacement = findWifiProfile(ssid) >= 0 ? "" : replace;
+        wifiStageAt = millis();
+        wifiConfigResult = "pending";
+        return nullptr;
+    }
+
+    const char* getWifiConfigResult() const { return wifiConfigResult; }
+
+    void listWifiProfiles(JsonArray list) const {
+        for (size_t i = 0; i < wifiProfileCount; ++i) list.add(wifiProfiles[i].ssid);
     }
 
     void saveGeminiKey(const String& key) {
@@ -274,6 +379,21 @@ public:
     String getDeviceRoom() const    { return deviceRoom; }
     String getMeshKey() const       { return meshKey; }
     String getDeviceToken() const   { return deviceToken; }
+    bool needsApPasswordChange() const { return apPassword == "12345678"; }
+
+    bool saveApPassword(const String& password) {
+        if (password.length() < 8 || password.length() > 63 || password == "12345678") return false;
+        for (size_t i = 0; i < password.length(); ++i) {
+            if (password[i] < '!' || password[i] > '~') return false;
+        }
+        Preferences storage;
+        if (!storage.begin("ciborgue", false)) return false;
+        const bool saved = storage.putString("ap_pass", password) == password.length();
+        storage.end();
+        if (saved) apPassword = password;
+        return saved;
+    }
+
     String getApPassword() const    { return apPassword; }
 
     String rotateDeviceToken() {
@@ -340,8 +460,8 @@ public:
         staProbeStopAt = 0;
         lastWifiAttempt = millis();
         WiFi.mode(portalActiveFlag ? WIFI_AP_STA : WIFI_STA);
-        WiFi.setAutoReconnect(true);
-        WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+        nextWifiProfile = 0;
+        beginNextWifiProfile();
     }
 
     void applyPublicDns() {
@@ -357,12 +477,11 @@ public:
             return false;
         }
         WiFi.mode(portalActiveFlag ? WIFI_AP_STA : WIFI_STA);
-        WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-        Serial.printf("EVT:LOG=Conectando ao Wi-Fi '%s'...\n", wifiSsid.c_str());
-
-        unsigned long start = millis();
-        while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
-            delay(150);
+        nextWifiProfile = 0;
+        for (size_t tried = 0; tried < wifiProfileCount && !isWifiConnected(); ++tried) {
+            beginNextWifiProfile();
+            const auto start = millis();
+            while (!isWifiConnected() && millis() - start < timeoutMs) delay(150);
         }
 
         if (WiFi.status() == WL_CONNECTED) {
@@ -401,6 +520,10 @@ public:
     }
 
     void loopMaintainWifi() {
+        if (pendingWifi.ssid.length()) {
+            maintainWifiTrial(millis());
+            return;
+        }
         bool connectedNow = (WiFi.status() == WL_CONNECTED);
         if (connectedNow != lastWifiConnected) {
             lastWifiConnected = connectedNow;
@@ -418,6 +541,16 @@ public:
         }
 
         if (connectedNow) {
+            const String connectedSsid = WiFi.SSID();
+            const int index = findWifiProfile(connectedSsid);
+            if (index > 0 && wifiSsid != connectedSsid) {
+                const WifiProfile profile = wifiProfiles[index];
+                if (!rememberWifiProfile(profile, index)) {
+                    Serial.println("EVT:WIFI_CONFIG=storage_error");
+                    wifiSsid = profile.ssid;
+                    wifiPass = profile.password;
+                }
+            }
             staProbeStopAt = 0;
             if (!ntpConfigured) syncNtpTime();
             return;
@@ -444,8 +577,7 @@ public:
                 if (now - lastWifiAttempt >= 120000UL) {
                     lastWifiAttempt = now;
                     if (WiFi.getMode() != WIFI_AP_STA) WiFi.mode(WIFI_AP_STA);
-                    WiFi.setAutoReconnect(false);
-                    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+                    beginNextWifiProfile();
                     staProbeStopAt = now + 6000UL;
                 }
             } else if (now - lastWifiAttempt >= backoffMs) {
@@ -453,8 +585,7 @@ public:
                 if (WiFi.getMode() != WIFI_STA) {
                     WiFi.mode(WIFI_STA);
                 }
-                WiFi.setAutoReconnect(true);
-                WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+                beginNextWifiProfile();
                 backoffMs = min(60000UL, backoffMs * 2UL);
             }
         }

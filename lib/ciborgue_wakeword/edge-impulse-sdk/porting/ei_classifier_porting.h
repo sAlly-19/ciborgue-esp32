@@ -307,6 +307,7 @@ void ei_free(void *ptr);
 #define portTICK_RATE_MS portTICK_PERIOD_MS
 #endif
 #define EI_PORTING_ESPRESSIF      1
+#undef EI_PORTING_ARDUINO
 #define EI_PORTING_ARDUINO        0
 #else
 #define EI_PORTING_ESPRESSIF     0

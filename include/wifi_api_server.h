@@ -141,6 +141,7 @@ private:
     bool httpStarted = false;
     bool diagnosticOnly = false;
     bool staServicesStarted = false;
+    bool discoveryReady = false;
 
     struct RateLimitSlot {
         uint32_t ip = 0;
@@ -254,18 +255,24 @@ private:
             sounds.add(sfxKindToString(static_cast<SfxKind>(i)));
         }
         doc["device"]      = "Ciborgue ESP32-S3 (N16R8)";
-        doc["hostname"]    = "ciborgue.local";
+        doc["hostname"]    = "ciborgue-" + nvs.getDeviceId() + ".local";
+        doc["ap_password_change_required"] = nvs.needsApPasswordChange();
         doc["state"]       = stateToString(currentState);
         doc["emotion"]     = emotionToString(currentEmotion);
         doc["last_reply"]  = brain.getLastReply();
         doc["temp_c"]      = serialized(String(temperatureRead(), 1));
         doc["wifi_ok"]     = nvs.isWifiConnected();
+        doc["lan_https_ready"] = nvs.isWifiConnected() && api.isStarted();
+        nvs.listWifiProfiles(doc["wifi_profiles"].to<JsonArray>());
+        doc["wifi_config_status"] = nvs.getWifiConfigResult();
         doc["wifi_ssid"]   = nvs.getWifiSsid();
         doc["wifi_rssi"]   = nvs.isWifiConnected() ? WiFi.RSSI() : 0;
         doc["ip"]          = nvs.isWifiConnected() ? WiFi.localIP().toString() : "0.0.0.0";
         doc["has_key"]     = nvs.hasGeminiKey();
         doc["city"]        = nvs.getDefaultCity();
         doc["heap_kb"]     = ESP.getFreeHeap() / 1024;
+        doc["heap_min_kb"] = ESP.getMinFreeHeap() / 1024;
+        doc["heap_largest_kb"] = ESP.getMaxAllocHeap() / 1024;
         doc["psram_kb"]    = ESP.getFreePsram() / 1024;
         doc["uptime_s"]    = millis() / 1000;
         doc["led_r"]       = led.getR();
@@ -298,6 +305,9 @@ private:
         doc["sfx_vol"]       = nvs.getSfxVolume();
         doc["sfx_mute"]      = nvs.isSfxMuted();
         doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
+        doc["sfx_ready"] = sfx.isReady();
+        doc["cam_ready"] = cameras.isReady();
+        aiQueue.writeDiagnostics(doc["diagnostics"].to<JsonObject>());
         doc["sfx_idle"]      = nvs.isSfxIdleEnabled();
         doc["mic_vad"]       = nvs.isMicVadEnabled();
         doc["wake_thresh"]   = nvs.getWakeThresholdPct();
@@ -501,27 +511,40 @@ private:
         });
 
         onApi("/api/led", HTTP_POST, [this]() {
-            power.registerActivity();
             JsonDocument req;
             if (!readRequestObject(req)) return;
 
             if (req["color"].is<const char*>() || req["cor"].is<const char*>()) {
                 String cor = req["color"] | req["cor"] | "azul";
                 String efeito = req["effect"] | req["efeito"] | "solido";
-                led.setNamedColor(cor, efeito);
+                bool applied = false;
+                const String reply = led.setNamedColor(cor, efeito, &applied);
+                if (!applied) {
+                    rejectRequest(reply.c_str());
+                    return;
+                }
             } else {
-                int r = req["r"] | 0;
-                int g = req["g"] | 255;
-                int b = req["b"] | 120;
                 String modeStr = req["mode"] | "SOLID";
                 modeStr.toUpperCase();
                 LedEffectMode mode = LED_MODE_SOLID;
                 if (modeStr == "PULSE" || modeStr == "PULSAR") mode = LED_MODE_PULSE;
                 else if (modeStr == "RAINBOW" || modeStr == "ARCO_IRIS") mode = LED_MODE_RAINBOW;
                 else if (modeStr == "ALERT" || modeStr == "ALERTA") mode = LED_MODE_ALERT;
-                if (modeStr == "STATE") led.setStateMode();
-                else led.setCustomColor((uint8_t)r, (uint8_t)g, (uint8_t)b, mode);
+                else if (modeStr != "STATE" && modeStr != "SOLID") {
+                    rejectRequest("Efeito do LED desconhecido");
+                    return;
+                }
+                if (modeStr == "STATE") {
+                    led.setStateMode();
+                } else {
+                    if (!req["r"].is<uint8_t>() || !req["g"].is<uint8_t>() || !req["b"].is<uint8_t>()) {
+                        rejectRequest("Informe os tres canais RGB entre 0 e 255");
+                        return;
+                    }
+                    led.setCustomColor(req["r"].as<uint8_t>(), req["g"].as<uint8_t>(), req["b"].as<uint8_t>(), mode);
+                }
             }
+            power.registerActivity();
             sendTelemetryPacket();
             api.send(200, "application/json", buildStatusJson());
         });
@@ -727,6 +750,21 @@ private:
             JsonDocument req;
             if (!readRequestObject(req)) return;
 
+            if (!req["wifi_ssid"].isUnbound() || !req["wifi_password"].isUnbound()) {
+                if (!req["wifi_ssid"].is<const char*>() || !req["wifi_password"].is<const char*>() ||
+                    (!req["wifi_replace"].isUnbound() && !req["wifi_replace"].is<const char*>())) {
+                    rejectRequest("Informe a rede e a senha Wi-Fi");
+                    return;
+                }
+                const char* error = nvs.stageWifi(req["wifi_ssid"].as<String>(),
+                                                  req["wifi_password"].as<String>(),
+                                                  req["wifi_replace"] | "");
+                if (error) {
+                    rejectRequest(error);
+                    return;
+                }
+            }
+
             if (req["gemini_key"].is<const char*>()) {
                 String k = req["gemini_key"].as<String>();
                 k.trim();
@@ -736,14 +774,6 @@ private:
                 String c = req["city"].as<String>();
                 c.trim();
                 if (c.length() > 0) nvs.saveDefaultCity(c);
-            }
-            if (req["wifi_ssid"].is<const char*>() && req["wifi_password"].is<const char*>()) {
-                String ssid = req["wifi_ssid"].as<String>();
-                String pass = req["wifi_password"].as<String>();
-                ssid.trim();
-                if (ssid.length() > 0) {
-                    nvs.saveWifi(ssid, pass);
-                }
             }
             if (req["sfx_vol"].is<int>()) {
                 nvs.saveSfxVolume(req["sfx_vol"].as<int>());
@@ -971,21 +1001,68 @@ private:
         });
 
         onApi("/api/mesh", HTTP_POST, [this]() {
-            power.registerActivity();
             JsonDocument req;
-            if (deserializeJson(req, api.arg("plain"))) {
-                api.send(400, "application/json", "{\"ok\":false,\"error\":\"JSON invalido\"}");
-                return;
+            if (!readRequestObject(req)) return;
+            const String target = req["target"] | "*";
+            const String action = req["action"] | "";
+            if (target.length() && target != "*" && !target.equalsIgnoreCase(nvs.getDeviceId()) &&
+                !target.equalsIgnoreCase(nvs.getDeviceName()) && !action.equalsIgnoreCase("discover")) {
+                String id = req["msg_id"] | "";
+                id.trim();
+                if (id.length() > 64) {
+                    rejectRequest("ID da operacao invalido");
+                    return;
+                }
+                req["msg_id"] = id.length() ? id : mesh.newOperationId();
             }
+            power.registerActivity();
             bool ok = true;
             String msg = mesh.handleApiAction(req.as<JsonObjectConst>(), ok);
             JsonDocument res;
             res["ok"] = ok;
             res["message"] = msg;
+            const String id = req["msg_id"] | "";
+            if (const char* status = mesh.deliveryStatus(id)) {
+                res["operation_id"] = id;
+                res["status"] = status;
+            }
             res["peers"] = serialized(mesh.getPeersJson());
             String out;
             serializeJson(res, out);
             api.send(200, "application/json", out);
+        });
+
+        onApi("/api/mesh/result", HTTP_GET, [this]() {
+            const String id = api.arg("id");
+            const char* status = mesh.deliveryStatus(id);
+            if (!status) {
+                api.send(404, "application/json", "{\"ok\":false,\"error\":\"Operacao desconhecida ou expirada\"}");
+                return;
+            }
+            JsonDocument result;
+            result["ok"] = true;
+            result["operation_id"] = id;
+            result["status"] = status;
+            String body;
+            serializeJson(result, body);
+            api.send(200, "application/json", body);
+        });
+
+        onApi("/api/pc/result", HTTP_GET, [this]() {
+            const String value = api.arg("id");
+            char* end = nullptr;
+            const uint32_t id = strtoul(value.c_str(), &end, 10);
+            if (!id || !end || *end || !tools.hasPcOperation(id)) {
+                api.send(404, "application/json", "{\"ok\":false,\"error\":\"Operacao desconhecida ou expirada\"}");
+                return;
+            }
+            JsonDocument result;
+            result["ok"] = true;
+            result["operation_id"] = id;
+            result["status"] = "unknown";
+            String body;
+            serializeJson(result, body);
+            api.send(200, "application/json", body);
         });
 
         onApi("/api/cameras", HTTP_GET, [this]() {
@@ -1004,8 +1081,14 @@ private:
             action.trim();
 
             if (action == "sync") {
-                if (req["cameras"].is<JsonArrayConst>()) {
-                    cameras.syncProfiles(req["cameras"].as<JsonArrayConst>());
+                const int count = cameras.syncProfiles(req["cameras"].as<JsonArrayConst>());
+                if (count == -1) {
+                    rejectRequest("Informe uma lista de perfis de camera validos");
+                    return;
+                }
+                if (count == -2) {
+                    api.send(503, "application/json", "{\"ok\":false,\"error\":\"Falha ao gravar perfis\"}");
+                    return;
                 }
             } else if (action == "upsert") {
                 String id = req["id"] | "";
@@ -1107,11 +1190,12 @@ public:
     void ensureStaServicesStarted() {
         if (staServicesStarted || !nvs.isWifiConnected()) return;
         ensureRoutesRegistered();
-        MDNS.begin("ciborgue");
-        MDNS.addService("https", "tcp", 443);
-        udp.begin(4210);
+        const String hostname = "ciborgue-" + nvs.getDeviceId();
+        MDNS.begin(hostname.c_str());
+        discoveryReady = udp.begin(4210);
         staServicesStarted = true;
-        serialWriteLine("EVT:LOG=Descoberta LAN iniciada.");
+        serialWriteLine(discoveryReady ? "EVT:LOG=Descoberta LAN iniciada." :
+                                         "EVT:LOG=Descoberta UDP indisponivel.");
     }
 
     void beginIfWifiConnected() {
@@ -1136,12 +1220,14 @@ public:
         const auto now = millis();
         if (!api.isStarted() && (lastHttpsAttempt == 0 || now - lastHttpsAttempt >= 5000UL)) {
             lastHttpsAttempt = now;
-            if (!api.begin(lanTlsIdentity, stationAddress)) {
+            if (!api.begin(lanTlsIdentity, stationAddress, nvs.getDeviceToken())) {
                 serialWriteLine("EVT:LOG=API HTTPS indisponivel.");
+            } else {
+                MDNS.addService("https", "tcp", 443);
             }
         }
 
-        int packetSize = udp.parsePacket();
+        int packetSize = discoveryReady ? udp.parsePacket() : 0;
         if (packetSize > 0) {
             char buf[128];
             int len = udp.read(buf, sizeof(buf) - 1);
@@ -1149,9 +1235,10 @@ public:
                 buf[len] = '\0';
                 String msg(buf);
                 msg.trim();
-                if (msg.startsWith("CIBORGUE_DISCOVER")) {
+                if (api.isStarted() && msg.startsWith("CIBORGUE_DISCOVER")) {
                     String resp = String("{\"device\":\"Ciborgue ESP32-S3\",\"ip\":\"") +
-                                  WiFi.localIP().toString() + "\",\"port\":443,\"scheme\":\"https\",\"hostname\":\"ciborgue.local\"}";
+                                  WiFi.localIP().toString() + "\",\"port\":443,\"scheme\":\"https\",\"hostname\":\"ciborgue-" +
+                                  nvs.getDeviceId() + ".local\"}";
                     udp.beginPacket(udp.remoteIP(), udp.remotePort());
                     udp.print(resp);
                     udp.endPacket();

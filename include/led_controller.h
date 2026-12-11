@@ -10,6 +10,8 @@ private:
     uint8_t customR = 0, customG = 120, customB = 255;
     uint8_t currentR = 0, currentG = 0, currentB = 0;
     LedEffectMode effectMode = LED_MODE_STATE;
+    LedEffectMode pomodoroMode = LED_MODE_STATE;
+    uint8_t pomodoroR = 0, pomodoroG = 0, pomodoroB = 0;
     unsigned long lastUpdate = 0;
     int animStep = 10;
     bool animUp = true;
@@ -64,6 +66,15 @@ public:
         effectMode = LED_MODE_STATE;
     }
 
+    void setPomodoroColor(uint8_t r, uint8_t g, uint8_t b, LedEffectMode mode) {
+        pomodoroR = r;
+        pomodoroG = g;
+        pomodoroB = b;
+        pomodoroMode = mode;
+    }
+
+    void clearPomodoroColor() { pomodoroMode = LED_MODE_STATE; }
+
     void setBrightnessScale(float scale) {
         if (scale < 0.0f) scale = 0.0f;
         if (scale > 1.0f) scale = 1.0f;
@@ -88,13 +99,16 @@ public:
         Serial.printf("EVT:LED=%d,%d,%d,%s\n", r, g, b, modeName);
     }
 
-    String setNamedColor(String colorName, String effectName = "solido") {
+    String setNamedColor(String colorName, String effectName = "solido", bool* applied = nullptr) {
         colorName.toLowerCase();
         colorName.trim();
         effectName.toLowerCase();
         effectName.trim();
+        if (applied) *applied = false;
 
         uint8_t r = 0, g = 120, b = 255;
+        const bool rainbow = colorName == "arco iris" || colorName == "arco-iris" ||
+                             colorName == "arco_iris" || colorName == "rainbow";
         if (colorName.indexOf("vermelh") >= 0)      { r = 255; g = 0;   b = 0;   }
         else if (colorName.indexOf("verde") >= 0)   { r = 0;   g = 255; b = 20;  }
         else if (colorName.indexOf("azul") >= 0)    { r = 0;   g = 80;  b = 255; }
@@ -106,18 +120,23 @@ public:
         else if (colorName.indexOf("branc") >= 0)   { r = 220; g = 220; b = 220; }
         else if (colorName.indexOf("apag") >= 0 || colorName.indexOf("deslig") >= 0 || colorName.indexOf("preto") >= 0) {
             r = 0; g = 0; b = 0;
+        } else if (!rainbow) {
+            return "Cor do LED desconhecida.";
         }
 
         LedEffectMode mode = LED_MODE_SOLID;
-        if (effectName.indexOf("arco") >= 0 || effectName.indexOf("rainbow") >= 0 || colorName.indexOf("arco") >= 0) {
+        if (effectName == "arco_iris" || effectName == "arco iris" || effectName == "rainbow" || rainbow) {
             mode = LED_MODE_RAINBOW;
         } else if (effectName.indexOf("puls") >= 0 || effectName.indexOf("respir") >= 0) {
             mode = LED_MODE_PULSE;
         } else if (effectName.indexOf("alert") >= 0 || effectName.indexOf("pisc") >= 0) {
             mode = LED_MODE_ALERT;
+        } else if (effectName != "solido" && effectName != "solid") {
+            return "Efeito do LED desconhecido.";
         }
 
         setCustomColor(r, g, b, mode);
+        if (applied) *applied = true;
         return String("LED ajustado para cor ") + colorName + " com efeito " + effectName + ".";
     }
 
@@ -127,25 +146,30 @@ public:
         lastUpdate = now;
 
         // Se estiver em modo customizado (quando o estado é IDLE ou CUSTOM)
-        if (effectMode != LED_MODE_STATE && (state == STATE_IDLE || state == STATE_CUSTOM)) {
-            if (effectMode == LED_MODE_SOLID) {
-                writeHardware(customR, customG, customB);
+        const bool pomodoro = pomodoroMode != LED_MODE_STATE;
+        const LedEffectMode mode = pomodoro ? pomodoroMode : effectMode;
+        const uint8_t colorR = pomodoro ? pomodoroR : customR;
+        const uint8_t colorG = pomodoro ? pomodoroG : customG;
+        const uint8_t colorB = pomodoro ? pomodoroB : customB;
+        if (mode != LED_MODE_STATE && (state == STATE_IDLE || state == STATE_CUSTOM)) {
+            if (mode == LED_MODE_SOLID) {
+                writeHardware(colorR, colorG, colorB);
                 return;
-            } else if (effectMode == LED_MODE_PULSE) {
+            } else if (mode == LED_MODE_PULSE) {
                 if (animUp) { animStep += 2; if (animStep >= 100) animUp = false; }
                 else        { animStep -= 2; if (animStep <= 8)   animUp = true;  }
                 float scale = animStep / 100.0f;
-                writeHardware((uint8_t)(customR * scale), (uint8_t)(customG * scale), (uint8_t)(customB * scale));
+                writeHardware((uint8_t)(colorR * scale), (uint8_t)(colorG * scale), (uint8_t)(colorB * scale));
                 return;
-            } else if (effectMode == LED_MODE_RAINBOW) {
+            } else if (mode == LED_MODE_RAINBOW) {
                 rainbowHue = (rainbowHue + 2) & 0xFF;
                 uint8_t r, g, b;
                 hsvToRgb(rainbowHue, 255, 90, r, g, b);
                 writeHardware(r, g, b);
                 return;
-            } else if (effectMode == LED_MODE_ALERT) {
+            } else if (mode == LED_MODE_ALERT) {
                 bool on = ((now / 150) % 2) == 0;
-                writeHardware(on ? customR : 0, on ? customG : 0, on ? customB : 0);
+                writeHardware(on ? colorR : 0, on ? colorG : 0, on ? colorB : 0);
                 return;
             }
         }

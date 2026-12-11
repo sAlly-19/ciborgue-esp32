@@ -12,7 +12,7 @@ class LanHttpsServer {
 public:
     enum class Method { Get, Post, Options };
 
-    bool begin(LanTlsIdentity& identity, IPAddress stationAddress);
+    bool begin(LanTlsIdentity& identity, IPAddress stationAddress, const String& token);
     bool isStarted() const { return handle != nullptr; }
     void setStationAddress(IPAddress address) { stationIp.store(static_cast<uint32_t>(address)); }
     void poll();
@@ -37,5 +37,6 @@ private:
     Request* current = nullptr;
     QueueHandle_t queue = nullptr;
     void* handle = nullptr;
+    String expectedAuthorization;
     std::atomic<uint32_t> stationIp{0};
 };

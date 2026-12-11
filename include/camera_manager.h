@@ -9,6 +9,7 @@
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <vector>
+#include <algorithm>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -17,6 +18,7 @@
 #include "nvs_config.h"
 #include "display_hal.h"
 #include "sfx_synth.h"
+#include "state_storage.h"
 
 extern void notifyUserActivity();
 extern void setRobotEmotion(FaceEmotion newEmotion);
@@ -91,10 +93,10 @@ private:
         if (mux) xSemaphoreGive(mux);
     }
 
-    void saveProfilesToNvsLocked() {
+    bool publishProfilesLocked(std::vector<CameraProfile>& updated) {
         JsonDocument doc;
         JsonArray arr = doc.to<JsonArray>();
-        for (const auto& c : profiles) {
+        for (const auto& c : updated) {
             JsonObject o = arr.add<JsonObject>();
             o["id"] = c.id;
             o["name"] = c.name;
@@ -102,12 +104,21 @@ private:
             o["mode"] = c.mode;
             o["sentinel"] = c.sentinel;
         }
-        String out;
-        serializeJson(doc, out);
-        if (prefs.begin("cib_cam", false)) {
-            prefs.putString("profiles", out);
-            prefs.end();
+        if (!storeStateJson("cib_cam", "profiles", doc)) return false;
+        profiles.swap(updated);
+        if (viewActive) {
+            const auto active = std::find_if(profiles.begin(), profiles.end(), [this](const CameraProfile& camera) {
+                return camera.id == activeId && camera.snapshotUrl == activeUrl;
+            });
+            if (active == profiles.end()) {
+                viewActive = false;
+                ++currentEpoch;
+                activeId = "";
+                activeUrl = "";
+                display.clearCameraWidget();
+            }
         }
+        return true;
     }
 
     void loadProfilesFromNvs() {
@@ -192,8 +203,7 @@ private:
             bool shouldFetch = false;
             bool timedOut = false;
             uint32_t capturedEpoch = 0;
-            String url, name, badge, caption, timedOutName;
-            unsigned long untilMs = 0;
+            String url, name, timedOutName;
             unsigned long now = millis();
 
             lock();
@@ -208,6 +218,7 @@ private:
                     currentEpoch++;
                     timedOut = true;
                     timedOutName = activeName;
+                    display.clearCameraWidget();
                     activeId = "";
                 } else if (nvs.isWifiConnected() && activeUrl.length() > 0) {
                     active = true;
@@ -219,16 +230,12 @@ private:
                         capturedEpoch = currentEpoch;
                         url = activeUrl;
                         name = activeName;
-                        badge = activeBadge;
-                        caption = activeCaption;
-                        untilMs = viewUntilMs;
                     }
                 }
             }
             unlock();
 
             if (timedOut) {
-                display.clearCameraWidget();
                 Serial.println("EVT:WIDGET={\"type\":\"NONE\"}");
                 emitCamEvent("VISOR_TIMEOUT", timedOutName, "Visor da camera encerrado por tempo.");
                 vTaskDelay(pdMS_TO_TICKS(150));
@@ -289,21 +296,13 @@ private:
                                (jpegBuf[readTotal - 2] == 0xFF && jpegBuf[readTotal - 1] == 0xD9));
 
                         if (validJpegStart && completeLen) {
-                            bool stillSame = false;
-                            unsigned long remMs = CAM_VIEW_DEFAULT_TIMEOUT_MS;
                             lock();
-                            if (viewActive && currentEpoch == capturedEpoch) {
-                                stillSame = true;
-                                unsigned long nowMs = millis();
-                                remMs = (untilMs > nowMs) ? (untilMs - nowMs) : CAM_VIEW_DEFAULT_TIMEOUT_MS;
-                            }
+                            const bool stillSame = viewActive && currentEpoch == capturedEpoch &&
+                                static_cast<long>(millis() - viewUntilMs) < 0;
                             unlock();
-
                             if (stillSame) {
-                                decodedThisTick = display.updateCameraFrame(jpegBuf, readTotal, name, badge, caption, remMs);
-                                if (!decodedThisTick) {
-                                    errorMsg = "ERRO DECODIFICACAO JPEG";
-                                }
+                                decodedThisTick = display.updateCameraFrame(jpegBuf, readTotal, capturedEpoch);
+                                if (!decodedThisTick) errorMsg = "ERRO DECODIFICACAO JPEG";
                             }
                         } else {
                             errorMsg = "FRAME JPEG INCOMPLETO";
@@ -343,13 +342,9 @@ private:
                 if (consecutiveErrors >= 2) {
                     nextAllowedFetchMs = millis() + CAM_ERROR_BACKOFF_MS;
                 }
-                bool stillSame = false;
                 lock();
-                stillSame = viewActive && (currentEpoch == capturedEpoch);
+                if (viewActive && currentEpoch == capturedEpoch) display.setCameraStatusText(errorMsg);
                 unlock();
-                if (stillSame) {
-                    display.setCameraStatusText(errorMsg);
-                }
             }
 
             vTaskDelay(pdMS_TO_TICKS(60));
@@ -366,21 +361,29 @@ public:
 
     void begin() {
         mux = xSemaphoreCreateMutex();
+        if (!mux) {
+            serialWriteLine("ERR:CAMERA_MUTEX");
+            return;
+        }
         jpegBuf = static_cast<uint8_t*>(ps_malloc(CAM_MAX_JPEG_BYTES));
         if (!jpegBuf) {
             jpegBuf = static_cast<uint8_t*>(malloc(CAM_MAX_JPEG_BYTES));
         }
         loadProfilesFromNvs();
-        if (mux && !fetchTaskHandle) {
-            xTaskCreatePinnedToCore(fetchTaskEntry, "CamFetchTask", 8192, this, 1, &fetchTaskHandle, 1);
+        if (!jpegBuf || xTaskCreatePinnedToCore(fetchTaskEntry, "CamFetchTask", 8192, this, 1,
+                                               &fetchTaskHandle, 1) != pdPASS) {
+            free(jpegBuf);
+            jpegBuf = nullptr;
+            serialWriteLine("ERR:CAMERA_WORKER");
         }
     }
 
+    bool isReady() const { return mux && jpegBuf && fetchTaskHandle; }
+
     int syncProfiles(JsonArrayConst arr) {
-        lock();
-        profiles.clear();
+        if (!mux || arr.isNull() || arr.size() > CAM_MAX_PROFILES) return -1;
+        std::vector<CameraProfile> updated;
         for (JsonObjectConst o : arr) {
-            if ((int)profiles.size() >= CAM_MAX_PROFILES) break;
             CameraProfile p;
             p.id = o["id"] | "";
             p.name = o["name"] | p.id;
@@ -390,13 +393,15 @@ public:
             p.id.trim();
             p.name.trim();
             p.snapshotUrl.trim();
-            if (p.id.length() > 0 && p.snapshotUrl.length() > 0) {
-                profiles.push_back(p);
-            }
+            if (p.id.isEmpty() || p.id.length() > 40 || !isAllowedSnapshotUrl(p.snapshotUrl)) return -1;
+            for (const auto& existing : updated) if (existing.id == p.id) return -1;
+            updated.push_back(p);
         }
-        saveProfilesToNvsLocked();
-        int cnt = (int)profiles.size();
+        lock();
+        const bool saved = publishProfilesLocked(updated);
+        const int cnt = profiles.size();
         unlock();
+        if (!saved) return -2;
 
         Serial.printf("EVT:LOG=[Camera] %d perfil(is) sincronizado(s) na Flash NVS.\n", cnt);
         emitCamEvent("SYNC", "Cameras", String(cnt) + " camera(s) sincronizada(s)");
@@ -446,8 +451,13 @@ public:
             modeUpper = "DIRECT";
         }
 
+        if (!mux) {
+            errOut = "Configuracao das cameras indisponivel.";
+            return false;
+        }
         lock();
-        for (auto& c : profiles) {
+        auto updated = profiles;
+        for (auto& c : updated) {
             if (c.id == id) {
                 if (url.length() > 0) {
                     if (!isHttpUrl(url)) {
@@ -462,8 +472,12 @@ public:
                 if (mode.length() > 0) {
                     c.mode = modeUpper;
                 }
-                saveProfilesToNvsLocked();
+                const bool saved = publishProfilesLocked(updated);
                 unlock();
+                if (!saved) {
+                    errOut = "Falha ao gravar os perfis das cameras.";
+                    return false;
+                }
                 emitCamEvent("UPSERT", name, "Perfil atualizado");
                 return true;
             }
@@ -486,9 +500,13 @@ public:
         p.snapshotUrl = url;
         p.mode = modeUpper;
         p.sentinel = sentinel;
-        profiles.push_back(p);
-        saveProfilesToNvsLocked();
+        updated.push_back(p);
+        const bool saved = publishProfilesLocked(updated);
         unlock();
+        if (!saved) {
+            errOut = "Falha ao gravar os perfis das cameras.";
+            return false;
+        }
 
         emitCamEvent("UPSERT", name, "Camera adicionada");
         return true;
@@ -503,31 +521,30 @@ public:
         }
 
         String removedName;
-        bool wasViewing = false;
-        bool found = false;
+        if (!mux) {
+            errOut = "Configuracao das cameras indisponivel.";
+            return false;
+        }
 
         lock();
-        for (auto it = profiles.begin(); it != profiles.end(); ++it) {
+        auto updated = profiles;
+        for (auto it = updated.begin(); it != updated.end(); ++it) {
             if (it->id == id) {
                 removedName = it->name;
-                wasViewing = viewActive && (activeId == id);
-                profiles.erase(it);
-                saveProfilesToNvsLocked();
-                found = true;
-                break;
+                updated.erase(it);
+                const bool saved = publishProfilesLocked(updated);
+                unlock();
+                if (!saved) {
+                    errOut = "Falha ao gravar os perfis das cameras.";
+                    return false;
+                }
+                emitCamEvent("REMOVE", removedName, "Camera removida");
+                return true;
             }
         }
         unlock();
-
-        if (!found) {
-            errOut = "Camera nao encontrada.";
-            return false;
-        }
-        if (wasViewing) {
-            stopView(false);
-        }
-        emitCamEvent("REMOVE", removedName, "Camera removida");
-        return true;
+        errOut = "Camera nao encontrada.";
+        return false;
     }
 
     bool startViewByIdOrName(const String& idOrName,
@@ -535,6 +552,7 @@ public:
                              const String& caption = "",
                              unsigned long timeoutMs = CAM_VIEW_DEFAULT_TIMEOUT_MS,
                              String* matchedNameOut = nullptr) {
+        if (!isReady()) return false;
         String badgeCopy = badge.length() > 0 ? badge : String("AO VIVO");
         CameraProfile cam;
         lock();
@@ -550,6 +568,7 @@ public:
             viewUntilMs = millis() + timeoutMs;
             lastFetchMs = 0;
             forceFetchNow = true;
+            display.showCameraLoading(cam.name, badgeCopy, caption, timeoutMs, currentEpoch);
         }
         unlock();
 
@@ -558,7 +577,6 @@ public:
         }
         if (matchedNameOut) *matchedNameOut = cam.name;
         notifyUserActivity();
-        display.showCameraLoading(cam.name, badgeCopy, caption, timeoutMs);
         emitCamEvent("VIEW", cam.name, String("Exibindo no visor 296x240 (") + badgeCopy + ")");
         return true;
     }
@@ -573,9 +591,8 @@ public:
         currentEpoch++;
         activeId = "";
         activeUrl = "";
-        unlock();
-
         display.clearCameraWidget();
+        unlock();
         Serial.println("EVT:WIDGET={\"type\":\"NONE\"}");
         if (emitEvent && wasActive) {
             emitCamEvent("STOP", prevName.length() > 0 ? prevName : String("Visor"), "Visor da camera fechado.");

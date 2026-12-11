@@ -35,7 +35,6 @@ private:
     String lastReplyText = "Ciborgue Pronto";
     int consecutiveTransportFails = 0;
     unsigned long circuitOpenUntil = 0;
-    unsigned long activeDeadlineMs = 0;
 
     const char* BASE_SYSTEM_PROMPT =
         "Você é o 'Ciborgue', um robô de mesa inteligente, expressivo, ágil e verdadeiro assistente pessoal. "
@@ -89,7 +88,8 @@ private:
     int sendGeminiPostSingleRaw(const String& apiKey, const char* modelName,
                                 const uint8_t* payloadBytes, size_t payloadLen,
                                 String& responseOut, uint32_t readTimeoutMs = GEMINI_CONNECT_TIMEOUT_MS) {
-        TlsNetGuard tlsGuard(pdMS_TO_TICKS(readTimeoutMs + 3000UL));
+        const uint32_t startedAt = millis();
+        TlsNetGuard tlsGuard(pdMS_TO_TICKS(min(readTimeoutMs, uint32_t{1000})));
         if (!tlsGuard.acquired()) {
             return -1;
         }
@@ -97,10 +97,14 @@ private:
             Serial.println("EVT:LOG=[Gemini] Aguardando sincronizacao do relogio para TLS.");
             return -1;
         }
+        const uint32_t elapsed = millis() - startedAt;
+        if (elapsed >= readTimeoutMs) return -1;
+        readTimeoutMs -= elapsed;
         GeminiTlsClient localTls;
         localTls.setTimeout(max((uint32_t)6, (uint32_t)(readTimeoutMs / 1000UL + 2UL)));
 
         HTTPClient https;
+        https.setConnectTimeout(min(readTimeoutMs, uint32_t{4000}));
         https.setReuse(false);
         String url = String("https://generativelanguage.googleapis.com/v1beta/models/") +
                      modelName + ":generateContent?key=" + apiKey;
@@ -129,7 +133,8 @@ private:
 
     int sendGeminiPostRaw(const String& apiKey, const uint8_t* payloadBytes, size_t payloadLen,
                           String& responseOut, String& usedModelInOut,
-                          uint32_t readTimeoutMs = GEMINI_CONNECT_TIMEOUT_MS) {
+                          uint32_t readTimeoutMs = GEMINI_CONNECT_TIMEOUT_MS,
+                          unsigned long deadlineMs = 0) {
         const char* models[] = {
             "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
@@ -139,8 +144,12 @@ private:
         const int numModels = sizeof(models) / sizeof(models[0]);
 
         if (usedModelInOut.length() > 0) {
+            const long remaining = deadlineMs ? static_cast<long>(deadlineMs - millis()) :
+                                                static_cast<long>(readTimeoutMs);
+            if (remaining <= 300) return -1;
             responseOut = "";
-            int prefCode = sendGeminiPostSingleRaw(apiKey, usedModelInOut.c_str(), payloadBytes, payloadLen, responseOut, readTimeoutMs);
+            int prefCode = sendGeminiPostSingleRaw(apiKey, usedModelInOut.c_str(), payloadBytes,
+                                                  payloadLen, responseOut, min(readTimeoutMs, uint32_t(remaining)));
             if (prefCode == 200) {
                 consecutiveTransportFails = 0;
                 circuitOpenUntil = 0;
@@ -154,7 +163,7 @@ private:
         int lastCode = -1;
         int transportFailsThisCall = 0;
         for (int attempt = 0; attempt < numModels; attempt++) {
-            if (activeDeadlineMs > 0 && (long)(millis() - activeDeadlineMs) >= 0) {
+            if (deadlineMs > 0 && (long)(millis() - deadlineMs) >= 0) {
                 Serial.println("EVT:LOG=[Gemini] Deadline atingido, interrompendo tentativas.");
                 break;
             }
@@ -163,8 +172,8 @@ private:
                 continue;
             }
             uint32_t effTimeout = readTimeoutMs;
-            if (activeDeadlineMs > 0) {
-                long rem = (long)(activeDeadlineMs - millis());
+            if (deadlineMs > 0) {
+                long rem = (long)(deadlineMs - millis());
                 if (rem <= 300) break;
                 effTimeout = min(readTimeoutMs, (uint32_t)rem);
             }
@@ -208,15 +217,16 @@ private:
         return lastCode;
     }
 
-    int sendGeminiPost(const String& apiKey, const String& payloadStr, String& responseOut, String& usedModelInOut) {
+    int sendGeminiPost(const String& apiKey, const String& payloadStr, String& responseOut,
+                       String& usedModelInOut, unsigned long deadlineMs = 0) {
         return sendGeminiPostRaw(apiKey,
                                  reinterpret_cast<const uint8_t*>(payloadStr.c_str()),
-                                 payloadStr.length(), responseOut, usedModelInOut, GEMINI_CONNECT_TIMEOUT_MS);
+                                 payloadStr.length(), responseOut, usedModelInOut, GEMINI_CONNECT_TIMEOUT_MS, deadlineMs);
     }
 
     String runToolLoop(const String& apiKey, JsonDocument& reqDoc, const String& historyUserEntry,
                        const uint8_t* rawOverrideBytes = nullptr, size_t rawOverrideLen = 0,
-                       bool playThinkSfx = true) {
+                       bool playThinkSfx = true, unsigned long deadlineMs = 0) {
         String activeModel = "";
         String fallbackToolSummary = "";
         if (playThinkSfx) {
@@ -228,15 +238,15 @@ private:
             String rawResp;
             int status = -1;
             if (round == 0 && rawOverrideBytes != nullptr && rawOverrideLen > 0) {
-                status = sendGeminiPostRaw(apiKey, rawOverrideBytes, rawOverrideLen, rawResp, activeModel, 14000);
+                status = sendGeminiPostRaw(apiKey, rawOverrideBytes, rawOverrideLen, rawResp, activeModel, 14000, deadlineMs);
             } else {
                 String payload;
                 serializeJson(reqDoc, payload);
-                status = sendGeminiPost(apiKey, payload, rawResp, activeModel);
+                status = sendGeminiPost(apiKey, payload, rawResp, activeModel, deadlineMs);
             }
 
             if (status != 200) {
-                Serial.printf("EVT:LOG=Erro HTTP Gemini (%d): %s\n", status, rawResp.substring(0, 140).c_str());
+                serialPrintf("EVT:LOG=Erro HTTP Gemini (%d)\n", status);
                 if (fallbackToolSummary.length() > 0) {
                     appendToHistory("user", historyUserEntry);
                     appendToHistory("model", fallbackToolSummary);
@@ -310,12 +320,8 @@ private:
                         acao.trim();
                         acao.toLowerCase();
                         String fact = fnArgs["fato"] | "";
-                        if (acao == "confirmar") {
-                            memory.handleConversationMemory("confirme a memoria", toolResult);
-                        } else if (acao == "cancelar") {
-                            memory.handleConversationMemory("cancele a memoria", toolResult);
-                        } else if (acao == "limpar") {
-                            toolResult = tools.toolSalvarMemoria("limpar", "");
+                        if (acao == "confirmar" || acao == "cancelar" || acao == "limpar") {
+                            toolResult = "A alteracao exige um comando explicito da pessoa.";
                         } else {
                             if (memoryProposalReply.isEmpty()) {
                                 memoryProposalReply = memory.proposeConversationMemory(fact);
@@ -376,15 +382,15 @@ public:
         Serial.println("EVT:LOG=Histórico de conversa na memória RAM do ESP32 limpo.");
     }
 
-    String ask(const String& userPrompt, unsigned long deadlineMs = 0) {
-        activeDeadlineMs = deadlineMs;
-        struct DeadlineReset {
-            unsigned long& ref;
-            ~DeadlineReset() { ref = 0; }
-        } deadlineGuard{activeDeadlineMs};
-
+    String ask(const String& userPrompt, unsigned long deadlineMs, const String& source) {
         personality.onInteraction();
         setRobotEmotion(EMO_NEUTRAL);
+
+        String confirmationReply;
+        if (offlineEngine.resolveOfflineConfirmation(userPrompt, source, confirmationReply)) {
+            lastReplyText = confirmationReply;
+            return confirmationReply;
+        }
 
         String memoryReply;
         if (memory.handleConversationMemory(userPrompt, memoryReply)) {
@@ -401,14 +407,14 @@ public:
 
         if (!nvs.isWifiConnected() || !nvs.hasGeminiKey() || isCircuitOpen()) {
             Serial.printf("EVT:LOG=[Modo Offline Resiliente] net=%s\n", netModeToString(nvs.getNetMode()));
-            String offReply = offlineEngine.handleOffline(userPrompt);
+            String offReply = offlineEngine.handleOffline(userPrompt, source);
             lastReplyText = offReply;
             return offReply;
         }
 
         String apiKey = nvs.getGeminiKey();
         String fullSystemPrompt = String(BASE_SYSTEM_PROMPT) +
-                                  memory.buildContextForGemini() +
+                                  memory.buildContextForGemini(userPrompt) +
                                   personality.buildContextForGemini();
 
         JsonDocument reqDoc;
@@ -429,9 +435,9 @@ public:
         JsonArray toolsArr = reqDoc["tools"].to<JsonArray>();
         tools.populateToolsSchema(toolsArr);
 
-        String res = runToolLoop(apiKey, reqDoc, userPrompt);
+        String res = runToolLoop(apiKey, reqDoc, userPrompt, nullptr, 0, true, deadlineMs);
         if (res.length() > 0) return res;
-        String offFallback = offlineEngine.handleOffline(userPrompt);
+        String offFallback = offlineEngine.handleOffline(userPrompt, source);
         lastReplyText = offFallback;
         return offFallback;
     }

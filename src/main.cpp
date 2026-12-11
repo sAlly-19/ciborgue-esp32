@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <mbedtls/platform.h>
 #include "config.h"
 #include "serial_io.h"
 #include "robot_types.h"
@@ -236,6 +238,8 @@ void sendTelemetryPacket() {
     doc["ip"]         = nvsConfig.isWifiConnected() ? WiFi.localIP().toString() : "0.0.0.0";
     doc["has_key"]    = nvsConfig.hasGeminiKey();
     doc["heap_kb"]    = ESP.getFreeHeap() / 1024;
+    doc["heap_min_kb"] = ESP.getMinFreeHeap() / 1024;
+    doc["heap_largest_kb"] = ESP.getMaxAllocHeap() / 1024;
     doc["psram_kb"]   = ESP.getFreePsram() / 1024;
     doc["uptime_s"]   = millis() / 1000;
     doc["led_r"]      = ledController.getR();
@@ -261,12 +265,14 @@ void sendTelemetryPacket() {
 
     doc["net_mode"]      = netModeToString(nvsConfig.getNetMode());
     doc["portal_active"] = captivePortal.isActive();
+    doc["ap_password_change_required"] = nvsConfig.needsApPasswordChange();
     doc["ap_ip"]         = captivePortal.isActive() ? WiFi.softAPIP().toString() : "";
     doc["ap_clients"]    = captivePortal.isActive() ? WiFi.softAPgetStationNum() : 0;
     doc["power_stage"]   = powerStageToString(powerManager.getStage());
     doc["sfx_vol"]       = nvsConfig.getSfxVolume();
     doc["sfx_mute"]      = nvsConfig.isSfxMuted();
     doc["sfx_physical"] = ENABLE_PHYSICAL_AUDIO != 0;
+    doc["sfx_ready"] = sfxSynth.isReady();
     doc["sfx_idle"]      = nvsConfig.isSfxIdleEnabled();
     doc["mic_vad"]       = nvsConfig.isMicVadEnabled();
     doc["wake_thresh"]   = nvsConfig.getWakeThresholdPct();
@@ -280,14 +286,17 @@ void sendTelemetryPacket() {
     doc["tft_brightness"] = nvsConfig.getTftBrightness();
     doc["ble_enabled"] = nvsConfig.isBleEnabled();
     doc["ble_connected"] = bleSettings.isConnected();
+    doc["ble_ready"] = bleSettings.isReady();
     doc["device_id"]     = nvsConfig.getDeviceId();
     doc["device_name"]   = nvsConfig.getDeviceName();
     doc["device_room"]   = nvsConfig.getDeviceRoom();
     doc["mesh_peers"]    = meshManager.getPeerCount();
     doc["cam_active"]    = cameraManager.isViewing();
+    doc["cam_ready"] = cameraManager.isReady();
     doc["cam_id"]        = cameraManager.getActiveCameraId();
     doc["cam_sentinel"]  = cameraManager.isSentinelEnabled();
     doc["cam_patrol"]    = cameraManager.isPatrolEnabled();
+    aiJobQueue.writeDiagnostics(doc["diagnostics"].to<JsonObject>());
 
     doc["desk_clock"]    = displayHal.isDeskClockActive();
     doc["alarm_ringing"] = alarmManager.isRinging();
@@ -313,7 +322,7 @@ void animTask(void* pvParameters) {
         }
         animIsParked = false;
         const TickType_t frameStart = xTaskGetTickCount();
-        ledController.update(currentState);
+        ledController.update(alarmManager.isRinging() ? STATE_ALERT : currentState);
         displayHal.update();
         const TickType_t frameTicks = pdMS_TO_TICKS((currentState == STATE_SPEAK) ? 33 : 16);
         const TickType_t minYieldTicks = pdMS_TO_TICKS((currentState == STATE_SPEAK) ? 10 : 5);
@@ -489,15 +498,8 @@ void processSerialCommand(String cmd) {
         if (sep != -1) {
             String ssid = payload.substring(0, sep);
             String pass = payload.substring(sep + 1);
-            nvsConfig.saveWifi(ssid, pass);
-            Serial.printf("EVT:LOG=Credenciais Wi-Fi ('%s') salvas na Flash NVS!\n", ssid.c_str());
-            if (nvsConfig.connectWifi(WIFI_BOOT_CONNECT_TIMEOUT_MS)) {
-                if (captivePortal.isActive()) {
-                    captivePortal.stopPortal();
-                } else {
-                    wifiApiServer.ensureStaServicesStarted();
-                }
-            }
+            const char* error = nvsConfig.stageWifi(ssid, pass);
+            serialPrintf("EVT:WIFI_CONFIG=%s\n", error ? error : "pending");
             sendTelemetryPacket();
         }
         return;
@@ -817,27 +819,34 @@ void processSerialCommand(String cmd) {
 
     // 12. Controle Direto de Cor RGB ou Nome
     if (cmd.startsWith("RGB:")) {
-        String vals = cmd.substring(4);
-        int c1 = vals.indexOf(',');
-        int c2 = vals.lastIndexOf(',');
-        if (c1 != -1 && c2 != -1 && c2 > c1) {
-            int r = vals.substring(0, c1).toInt();
-            int g = vals.substring(c1 + 1, c2).toInt();
-            int b = vals.substring(c2 + 1).toInt();
-            ledController.setCustomColor((uint8_t)r, (uint8_t)g, (uint8_t)b, LED_MODE_SOLID);
-            Serial.printf("OK:RGB=%d,%d,%d\n", r, g, b);
+        const char* value = cmd.c_str() + 4;
+        uint8_t rgb[3];
+        for (size_t index = 0; index < 3; ++index) {
+            char* end = nullptr;
+            const long channel = strtol(value, &end, 10);
+            if (end == value || channel < 0 || channel > 255 ||
+                *end != (index < 2 ? ',' : '\0')) {
+                serialWriteLine("ERR:RGB_INVALID");
+                return;
+            }
+            rgb[index] = static_cast<uint8_t>(channel);
+            value = index < 2 ? end + 1 : end;
         }
+        ledController.setCustomColor(rgb[0], rgb[1], rgb[2], LED_MODE_SOLID);
+        serialPrintf("OK:RGB=%u,%u,%u\n", rgb[0], rgb[1], rgb[2]);
         return;
     }
 
     if (cmd.startsWith("CMD:COLOR=")) {
         String payload = cmd.substring(10);
         int sep = payload.indexOf(',');
+        bool applied = false;
         if (sep != -1) {
-            ledController.setNamedColor(payload.substring(0, sep), payload.substring(sep + 1));
+            ledController.setNamedColor(payload.substring(0, sep), payload.substring(sep + 1), &applied);
         } else {
-            ledController.setNamedColor(payload, "solido");
+            ledController.setNamedColor(payload, "solido", &applied);
         }
+        if (!applied) serialWriteLine("ERR:LED_INVALID");
         return;
     }
 
@@ -905,17 +914,34 @@ static void handleSafeBootSerial(const String& line) {
             serialWriteLine("ERR:WIFI_CONFIG");
             return;
         }
-        nvsConfig.saveWifi(line.substring(9, separator), line.substring(separator + 1));
-        nvsConfig.triggerAsyncReconnect();
-        serialWriteLine("EVT:LOG=[Safe] Configuracao Wi-Fi atualizada.");
+        const char* error = nvsConfig.stageWifi(line.substring(9, separator), line.substring(separator + 1));
+        serialPrintf("EVT:WIFI_CONFIG=%s\n", error ? error : "pending");
     } else {
         serialWriteLine("ERR:SAFE_MODE");
     }
 }
 
+static void* allocateTlsMemory(size_t count, size_t elementSize) {
+    if (elementSize != 0 && count > SIZE_MAX / elementSize) return nullptr;
+    const size_t bytes = count * elementSize;
+    constexpr size_t largeBufferBytes = 4096;
+    constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    constexpr uint32_t externalCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+
+    if (ESP.getPsramSize() == 0) {
+        return heap_caps_calloc(count, elementSize, internalCaps);
+    }
+    const bool preferPsram = bytes >= largeBufferBytes;
+    void* memory = heap_caps_calloc(count, elementSize, preferPsram ? externalCaps : internalCaps);
+    return memory ? memory : heap_caps_calloc(count, elementSize, preferPsram ? internalCaps : externalCaps);
+}
+
 void setup() {
     Serial.setRxBufferSize(SERIAL_RX_BUF_SIZE);
     Serial.begin(SERIAL_BAUD_RATE);
+    if (mbedtls_platform_set_calloc_free(allocateTlsMemory, heap_caps_free) != 0) {
+        Serial.println("EVT:LOG=[TLS] Falha ao configurar alocador.");
+    }
     serialIoInit();
     delay(300);
 
@@ -1032,6 +1058,8 @@ void loop() {
                     } else {
                         serialWriteLine("ERR:TLS_IDENTITY_UNAVAILABLE");
                     }
+                } else if (line == "CMD:AUTHORIZE_AP_SETUP") {
+                    captivePortal.authorizeFirstPasswordChange();
                 } else if (line == "CMD:GET_AP_PASS") {
                     serialPrintf("EVT:AP_PASS=%s\n", nvsConfig.getApPassword().c_str());
                 } else if (safeBootActive) {
@@ -1147,8 +1175,7 @@ void loop() {
         rtcAbnormalResetCount = 0;
     }
 
-    if (gTelemetryPending || (millis() - lastTelemetryMillis > 5000)) {
-        gTelemetryPending = false;
+    if (gTelemetryPending.exchange(false) || (millis() - lastTelemetryMillis > 5000)) {
         lastTelemetryMillis = millis();
         sendTelemetryPacket();
     }

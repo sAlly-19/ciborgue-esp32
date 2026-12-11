@@ -22,6 +22,7 @@ extern void speakOutLoud(const String& text);
 enum AiJobStatus : uint8_t {
     AI_JOB_EMPTY = 0,
     AI_JOB_PENDING,
+    AI_JOB_RUNNING,
     AI_JOB_DONE,
     AI_JOB_ERROR
 };
@@ -99,6 +100,7 @@ private:
                 if (idx >= 0) {
                     prompt = slots[idx].prompt;
                     source = slots[idx].source;
+                    slots[idx].status = AI_JOB_RUNNING;
                 }
                 xSemaphoreGive(mux);
             }
@@ -121,7 +123,7 @@ private:
             display.setSubtitle("Pensando...");
 
             unsigned long deadlineMs = millis() + AI_JOB_DEADLINE_MS;
-            String reply = brain.ask(prompt, deadlineMs);
+            String reply = brain.ask(prompt, deadlineMs, source);
             reply.replace("\n", " ");
             reply.trim();
 
@@ -170,6 +172,12 @@ public:
         if (!workerHandle) serialWriteLine("EVT:LOG=[AI] Fila assincrona indisponivel.");
     }
 
+    void writeDiagnostics(JsonObject diagnostics) const {
+        diagnostics["ai_queue_ready"] = mux && workQueue && workerHandle;
+        diagnostics["ai_waiting"] = workQueue ? uxQueueMessagesWaiting(workQueue) : 0;
+        if (workerHandle) diagnostics["ai_stack_low_water"] = uxTaskGetStackHighWaterMark(workerHandle);
+    }
+
     uint32_t enqueue(const String& prompt, const String& source) {
         if (!mux || !workQueue || !workerHandle || prompt.isEmpty()) return 0;
 
@@ -216,8 +224,9 @@ public:
         JsonDocument doc;
         doc["ok"] = (snap.status != AI_JOB_ERROR);
         doc["job_id"] = String(snap.id);
-        if (snap.status == AI_JOB_PENDING) {
+        if (snap.status == AI_JOB_PENDING || snap.status == AI_JOB_RUNNING) {
             doc["status"] = "pending";
+            doc["phase"] = snap.status == AI_JOB_RUNNING ? "running" : "queued";
         } else if (snap.status == AI_JOB_DONE) {
             doc["status"] = "done";
             doc["reply"] = snap.reply;

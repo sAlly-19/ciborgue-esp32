@@ -154,8 +154,11 @@ private:
     bool active = false;
     bool openedManually = false;
     bool awaitingNewConnection = false;
+    String apSetupCode;
+    uint32_t apSetupCodeIssuedAt = 0;
+    bool restartWithNewPassword = false;
     bool wifiEventsHooked = false;
-    unsigned long pendingConnectAt = 0;
+
     unsigned long connectedSinceAt = 0;
     unsigned long portalOpenedAt = 0;
 
@@ -257,6 +260,23 @@ private:
 
         html += "<label for=\"pass\">Senha Wi-Fi</label>";
         html += "<input id=\"pass\" name=\"pass\" type=\"password\" placeholder=\"Senha\">";
+
+        JsonDocument saved;
+        JsonArray profiles = saved.to<JsonArray>();
+        nvs.listWifiProfiles(profiles);
+        if (profiles.size() == 5) {
+            html += "<label for='wifi_replace'>Perfil para substituir ao adicionar nova rede</label>"
+                    "<select id='wifi_replace' name='wifi_replace'><option value=''>Selecione</option>";
+            for (const String ssid : profiles) {
+                const String escaped = htmlEscape(ssid);
+                html += "<option value=\"" + escaped + "\">" + escaped + "</option>";
+            }
+            html += "</select>";
+        }
+        const String wifiStatus = nvs.getWifiConfigResult();
+        if (wifiStatus == "connection_failed" || wifiStatus == "storage_error") {
+            html += "<p role='status'>Falha ao aplicar a rede. Os perfis anteriores foram mantidos.</p>";
+        }
 
         html += "<label for=\"key\">Chave Gemini API</label>";
         html += "<input id=\"key\" name=\"key\" type=\"password\" placeholder=\"";
@@ -374,13 +394,40 @@ public:
     void serveSetupPage(WebServer& server) {
         if (!requireSoftApRequest(server)) return;
         notifyUserActivity();
-        String html = buildSetupPage();
+        String html;
+        if (nvs.needsApPasswordChange()) {
+            html = FPSTR(PORTAL_HTML_HEAD);
+            html += "<h2>Defina a senha do Ciborgue-Setup</h2>"
+                    "<p>Envie <code>CMD:AUTHORIZE_AP_SETUP</code> pela Serial e digite o codigo exibido.</p>"
+                    "<form method='post' action='/setup/password'>"
+                    "<label for='code'>Codigo da Serial</label>"
+                    "<input id='code' name='code' required maxlength='16' autocomplete='off'>"
+                    "<label for='newpass'>Nova senha (8 a 63 caracteres ASCII sem espacos)</label>"
+                    "<input id='newpass' type='password' name='password' required minlength='8' maxlength='63' autocomplete='new-password'>"
+                    "<button class='btn' type='submit'>Salvar senha</button></form>";
+            html += FPSTR(PORTAL_HTML_TAIL);
+        } else {
+            html = buildSetupPage();
+        }
         int finRes = -1;
         size_t sent = sendHtmlPage(server, html, finRes);
         logDebug("HTTP " + String(server.method() == HTTP_HEAD ? "HEAD" : "GET") +
                  " host=" + server.hostHeader() + " uri=" + server.uri() +
                  " sent=" + String(sent) + "/" + String(html.length()) +
                  " fin=" + String(finRes) + " ua=" + uaShort(server));
+    }
+
+    void authorizeFirstPasswordChange() {
+        if (!active || !nvs.needsApPasswordChange()) {
+            Serial.println("ERR:AP_SETUP_UNAVAILABLE");
+            return;
+        }
+        char code[17];
+        snprintf(code, sizeof(code), "%08lx%08lx",
+                 static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+        apSetupCode = code;
+        apSetupCodeIssuedAt = millis();
+        Serial.printf("EVT:AP_SETUP_CODE=%s\n", code);
     }
 
     bool startPortal(bool manual = false) {
@@ -460,6 +507,7 @@ public:
         IPAddress realIp = WiFi.softAPIP();
         const bool dnsOk = apOk && cfgOk && realIp == apIp && dnsServer.start(53, realIp);
         if (!dnsOk) {
+            apSetupCode = "";
             dnsServer.stop();
             WiFi.softAPdisconnect(!keepStaOnline);
             WiFi.mode(WIFI_STA);
@@ -495,6 +543,7 @@ public:
 
     void stopPortal() {
         if (!active) return;
+        apSetupCode = "";
         dnsServer.stop();
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
@@ -521,13 +570,16 @@ public:
     void update() {
         if (!active) return;
 
-        dnsServer.processNextRequest();
-
-        if (pendingConnectAt > 0 && (long)(millis() - pendingConnectAt) >= 0) {
-            pendingConnectAt = 0;
-            awaitingNewConnection = true;
-            nvs.triggerAsyncReconnect();
+        if (restartWithNewPassword) {
+            restartWithNewPassword = false;
+            WiFi.softAPdisconnect(false);
+            if (!WiFi.softAP(CAPTIVE_AP_SSID, nvs.getApPassword().c_str(), 6, 0, 4)) {
+                stopPortal();
+                Serial.println("ERR:AP_RESTART");
+            }
+            return;
         }
+        dnsServer.processNextRequest();
 
         // Fecha automaticamente o SoftAP apos 10 minutos para evitar exposicao prolongada
         if (portalOpenedAt > 0 && (millis() - portalOpenedAt) >= PORTAL_AUTO_CLOSE_MS) {
@@ -537,7 +589,10 @@ public:
         }
 
         // Auto-fechamento seguro quando o Wi-Fi STA conectar (mantém portal manual aberto até salvar nova rede)
-        if ((!openedManually || awaitingNewConnection) && WiFi.status() == WL_CONNECTED) {
+        if (strcmp(nvs.getWifiConfigResult(), "pending") != 0 &&
+            ((!openedManually && !awaitingNewConnection) ||
+             (awaitingNewConnection && strcmp(nvs.getWifiConfigResult(), "saved") == 0)) &&
+            WiFi.status() == WL_CONNECTED) {
             if (connectedSinceAt == 0) {
                 connectedSinceAt = millis();
             } else if (millis() - connectedSinceAt >= 2500UL) {
@@ -572,8 +627,30 @@ public:
             logDebug("PING_HTTP fin=" + String(finRes) + " ua=" + uaShort(server));
         });
 
+        server.on("/setup/password", HTTP_POST, [this, &server]() {
+            if (!requireSoftApRequest(server)) return;
+            if (!nvs.needsApPasswordChange() || !apSetupCode.length() ||
+                millis() - apSetupCodeIssuedAt >= 120000UL || server.arg("code") != apSetupCode) {
+                server.send(403, "text/plain", "Codigo da Serial ausente, invalido ou expirado.");
+                return;
+            }
+            if (!nvs.saveApPassword(server.arg("password"))) {
+                server.send(422, "text/plain", "Senha invalida ou falha ao gravar.");
+                return;
+            }
+            apSetupCode = "";
+            server.send(200, "text/plain", "Senha salva. Reconecte ao Ciborgue-Setup com a nova senha.");
+            WiFiClient client = server.client();
+            finishClientResponse(client, 200);
+            restartWithNewPassword = true;
+        });
+
         server.on("/api/wifi_scan", HTTP_GET, [this, &server]() {
             if (!requireSoftApRequest(server)) return;
+            if (nvs.needsApPasswordChange() || restartWithNewPassword) {
+                server.send(403, "text/plain", "Defina a senha do ponto de acesso primeiro.");
+                return;
+            }
             notifyUserActivity();
             nvs.setScanInProgress(true);
             bool staWasOff = ((WiFi.getMode() & WIFI_STA) == 0);
@@ -630,18 +707,26 @@ public:
 
         server.on("/save", HTTP_POST, [this, &server]() {
             if (!requireSoftApRequest(server)) return;
+            if (nvs.needsApPasswordChange() || restartWithNewPassword) {
+                server.send(403, "text/plain", "Defina a senha do ponto de acesso primeiro.");
+                return;
+            }
             notifyUserActivity();
             String ssid = server.arg("ssid");
             String pass = server.arg("pass");
             String key  = server.arg("key");
             String city = server.arg("city");
             ssid.trim();
-            pass.trim();
             key.trim();
             city.trim();
 
             if (ssid.length() > 0) {
-                nvs.saveWifi(ssid, pass);
+                const char* error = nvs.stageWifi(ssid, pass, server.arg("wifi_replace"));
+                if (error) {
+                    server.send(409, "text/plain", error);
+                    return;
+                }
+                awaitingNewConnection = true;
             }
             if (key.length() > 10) {
                 nvs.saveGeminiKey(key);
@@ -657,9 +742,6 @@ public:
             nvs.saveFastPathEnabled(server.hasArg("fastpath"));
 
             sfx.play(SFX_HAPPY);
-            if (ssid.length() > 0) {
-                pendingConnectAt = millis() + 1000UL;
-            }
             sendTelemetryPacket();
 
             String resp = FPSTR(PORTAL_HTML_HEAD);

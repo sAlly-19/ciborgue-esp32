@@ -27,10 +27,25 @@ private:
 
     float baseline = 0.0f;
     bool calibrated = false;
+    uint64_t calibrationSum = 0;
+    uint8_t calibrationSamples = 0;
     int consecutiveHits = 0;
     unsigned long lastCheckMillis = 0;
     unsigned long lastPetReactionMillis = 0;
     int phraseIndex = 0;
+
+    void acceptCalibrationSample(uint32_t value) {
+        if (value <= 100U || value >= 2500000U) {
+            calibrationSum = 0;
+            calibrationSamples = 0;
+            return;
+        }
+        calibrationSum += value;
+        if (++calibrationSamples < 16) return;
+        baseline = static_cast<float>(calibrationSum / calibrationSamples);
+        calibrated = true;
+        serialPrintf("EVT:LOG=Touch GPIO %d calibrado (baseline=%.0f)\n", PIN_TOUCH_HEAD, baseline);
+    }
 
     const char* PET_PHRASES[4] = {
         "Awn, que carinho gostoso nos meus circuitos!",
@@ -51,20 +66,11 @@ public:
             (void)touchRead(PIN_TOUCH_HEAD);
             delay(12);
         }
-        uint64_t sum = 0;
-        int validSamples = 0;
         for (int i = 0; i < 16; i++) {
-            uint32_t v = touchRead(PIN_TOUCH_HEAD);
-            if (v > 100U && v < 2500000U) {
-                sum += v;
-                validSamples++;
-            }
+            acceptCalibrationSample(touchRead(PIN_TOUCH_HEAD));
             delay(10);
         }
-        baseline = (validSamples >= 4) ? (float)(sum / (uint64_t)validSamples) : 16000.0f;
-        calibrated = true;
-        serialPrintf("EVT:LOG=Sensor Touch de Carinho (GPIO %d) calibrado (baseline=%.0f)\n",
-                     PIN_TOUCH_HEAD, baseline);
+        if (!calibrated) serialWriteLine("EVT:LOG=Touch aguardando amostras validas.");
 #endif
     }
 
@@ -117,10 +123,13 @@ public:
 
     void update() {
 #if ENABLE_TOUCH_SENSOR
-        if (!calibrated) return;
         unsigned long now = millis();
         if (now - lastCheckMillis < 40) return; // Amostragem a 25 Hz
         lastCheckMillis = now;
+        if (!calibrated) {
+            acceptCalibrationSample(touchRead(PIN_TOUCH_HEAD));
+            return;
+        }
 
         // Evita disparo dentro do cooldown curto, mas permite toque prioritário durante alarme/widget/desk-clock
         bool canInterrupt = handlePriorityTapActionCheckOnly();
@@ -132,7 +141,10 @@ public:
         }
 
         float val = (float)touchRead(PIN_TOUCH_HEAD);
-        if (val <= 100.0f) return;
+        if (val <= 100.0f || val >= 4194303.0f) {
+            consecutiveHits = 0;
+            return;
+        }
 
         // No ESP32-S3 (22-bit, teto 4.194.303), o valor sobe ao tocar; nunca deixar threshold > 3.900.000
         float deltaReq = max(2200.0f, baseline * 0.22f);

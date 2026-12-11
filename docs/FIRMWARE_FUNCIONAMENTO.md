@@ -1,6 +1,7 @@
 # Ciborgue ESP32-S3 — funcionamento do firmware e registro das alterações
 
-**Data:** 10 de dezembro de 2026  
+**Data:** 11 de dezembro de 2026
+
 **Alvo:** ESP32-S3 N16R8, firmware Arduino compilado com PlatformIO.
 
 O mapa cobre as funcionalidades do firmware e suas integrações. As mudanças recentes incluem o fluxo de voz e a proteção das conexões do Gemini e da Bancada Windows. O aplicativo Android continua usando o protocolo anterior e perde acesso à API LAN do firmware novo até receber suporte ao HTTPS.
@@ -9,21 +10,34 @@ O mapa cobre as funcionalidades do firmware e suas integrações. As mudanças r
 
 ```mermaid
 flowchart TD
-    BOOT["Boot · diagnóstico e configuração NVS"] --> INIT["Inicializa drivers, tarefas e serviços"]
+    BOOT["Boot · diagnóstico e configuração NVS"] --> REC{"Modo seguro?"}
+    REC -->|Sim| SAFE["Serial · tela · configuração · HTTPS de diagnóstico"]
+    SAFE -->|CMD:SAFE_EXIT pela Serial| BOOT
+    REC -->|Não| INIT["Inicializa drivers, tarefas e serviços"]
     INIT --> LOOP["Loop Arduino · entradas, agenda e manutenção"]
     INIT --> ANIM["Tarefa de animação"]
     INIT --> VOZ["Tarefas de captura, voz e reprodução"]
-    INIT --> WIFI{"Wi-Fi disponível?"}
+    INIT --> PROFILES["Até cinco perfis Wi-Fi · última rede válida primeiro"]
+    PROFILES --> WIFI{"Wi-Fi disponível?"}
     WIFI -->|Sim| LAN["HTTPS LAN, mDNS e malha UDP"]
     WIFI -->|Não| AP["SoftAP e portal de provisionamento"]
-    AP --> CFG["Configuração persistida em NVS"]
-    CFG --> WIFI
+    AP --> SETUP{"Primeiro acesso com senha inicial?"}
+    SETUP -->|Sim| USB["Serial gera código de autorização"]
+    USB --> PASSWORD["Portal exige nova senha do ponto de acesso"]
+    PASSWORD --> FORM["Formulário de configuração"]
+    SETUP -->|Não| FORM
+    FORM --> TRIAL["Testa a conexão antes de gravar o perfil"]
+    TRIAL -->|Conectou| CFG["Perfis e configuração na NVS"]
+    TRIAL -->|Falhou| PROFILES
+    CFG --> PROFILES
     LOOP --> BLE["BLE · brilho, volume, mudo e chirps"]
     BLE --> CFG
     LOOP --> SERIAL["Serial · comandos, configuração e telemetria"]
     LOOP --> LOCAL["Touch, botão BOOT, energia e personalidade"]
     LOOP --> AGENDA["Timer, alarmes, Pomodoro e relógio"]
     LAN --> CHAT["Fila de IA para chat e comandos textuais"]
+    LAN --> RESULT["Consultas por ID · IA, malha unicast e PC"]
+    CHAT --> RESULT
     SERIAL --> CHAT
     CHAT --> REST["Gemini REST ou comandos locais"]
     REST --> TOOLS["Ferramentas do robô"]
@@ -33,7 +47,9 @@ flowchart TD
     TOOLS --> MEM["Tarefas, memória e preferências"]
     TOOLS --> CAM["Câmeras · snapshots, ronda e eventos"]
     TOOLS --> MESH["Malha · pares, recados e sincronização"]
-    TOOLS --> META["Hora, clima, status e ações no PC"]
+    TOOLS --> META["Hora, clima HTTPS, status e ações no PC"]
+    MESH --> RESULT
+    META --> RESULT
     LAN --> CAM
     LAN --> MESH
     LOCAL --> ANIM
@@ -66,6 +82,16 @@ flowchart TD
 | Malha local | mDNS e UDP oferecem descoberta na LAN. A malha entre Ciborgues troca presença, recados, emoções, alertas, sincronização de agenda, coreografias e diálogos entre pares. |
 | Câmeras | O firmware mantém perfis de câmeras, busca snapshots JPEG diretamente ou por bridge e mostra cards no TFT. Também oferece seleção de câmera, ronda, parada da visualização e tratamento de eventos de sentinela. |
 | Serviços e diagnóstico | Ferramentas consultam clima, hora, temperatura do chip, RSSI, heap, PSRAM e uptime. A Serial publica telemetria, estado e eventos de integração. Ações destinadas ao PC são encaminhadas ao aplicativo que acompanha os eventos Serial. |
+
+Alarmes podem tocar enquanto uma tarefa, um card ou o relógio permanece visível. A tela exibe o indicador **ALARME** nesse caso e usa o card de despertar quando o robô está ocioso. O LED sinaliza o alarme sem apagar a preferência de cor. O Gemini recebe fatos confirmados por pertinência à consulta. O firmware mantém as propostas de memória separadas dos fatos recuperáveis.
+
+## Provisionamento e resultados da API
+
+- O ESP32 mantém até cinco perfis de Wi-Fi. A configuração anterior é carregada como primeiro perfil quando ainda não existe uma lista. Uma rede candidata passa por um teste de conexão antes da gravação. Quando a lista está cheia, o portal pede que o usuário escolha um perfil para substituir. Pela API, os campos são `wifi_ssid`, `wifi_password` e, quando aplicável, `wifi_replace`.
+- Na instalação nova, a senha inicial do ponto de acesso é `12345678`. Abra o portal, envie `CMD:AUTHORIZE_AP_SETUP` pela Serial e informe o código e a nova senha no formulário. O código vale por dois minutos e deixa de valer após a troca. Uma senha já gravada é preservada.
+- O status HTTPS informa `lan_https_ready`, `wifi_profiles`, `wifi_config_status` e `ap_password_change_required`. A lista contém somente os nomes das redes. A consulta HTTPS e os eventos da Serial publicam o resultado do teste de conexão.
+- A malha usa o envelope autenticado v2 e permite até três envios com o mesmo ID para operações direcionadas. A consulta `GET /api/mesh/result?id=...` informa se o destino confirmou a recepção. A consulta `GET /api/pc/result?id=...` registra resultado desconhecido quando o PC não confirma a execução.
+- A consulta ao Open-Meteo valida o certificado e os campos da resposta. Quando ela falha, o firmware informa o horário e a última leitura válida para a mesma cidade, se ainda estiver em memória.
 
 ## Fluxo de voz atual
 

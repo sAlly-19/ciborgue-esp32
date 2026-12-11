@@ -1052,6 +1052,7 @@ private:
                    "Fale de forma natural, expressiva e concisa (sem markdown). "
                    "Use suas ferramentas sempre que pedirem: hora/data, mudar cor de LED, mudar expressão do rosto (50 faces, ex: bravo=ANGRY, feliz=HAPPY, chavoso/oculos=COOL, anjinho=ANGEL, lingua=TONGUE_OUT, rindo muito=LAUGHING_HARD, dormindo=SLEEPY, sapeca=MALICE, piscando=WINK, apaixonado=LOVE, chorando=SAD), "
                    "definir ou cancelar timer, alarme/despertador, Pomodoro, tarefas, salvar/confirmar/cancelar/limpar memória, clima, briefing do dia, modo sono (dormir/eco/acordar), relógio de mesa, humor do robô, áudio/volume, câmeras, controlar computador, rede Multi-Ciborgues ou abrir portal Wi-Fi. ";
+        p += "Para usar fatos lembrados, chame consultar_memorias com termos do pedido. ";
         p += memory.buildContextForGemini();
         p += personality.buildContextForGemini();
         return p;
@@ -1315,6 +1316,7 @@ private:
         bool loggedFirstAudio = false;
         bool sleepRequestedInSession = false;
         String liveTranscript = "";
+        String liveInputTranscript;
 
         unsigned long sessionStartMs = millis();
         unsigned long lastActivityMs = sessionStartMs;
@@ -1410,6 +1412,7 @@ private:
                 }
 
                 bool hasControlKeys = (strstr(msgPtr, "\"toolCall\"") != nullptr) ||
+                                      (strstr(msgPtr, "\"inputTranscription\"") != nullptr) ||
                                       (strstr(msgPtr, "\"voiceActivity\"") != nullptr) ||
                                       (strstr(msgPtr, "\"outputTranscription\"") != nullptr) ||
                                       (strstr(msgPtr, "\"turnComplete\"") != nullptr) ||
@@ -1430,6 +1433,10 @@ private:
                     markProcessing();
                 }
 
+                const String heard = doc["serverContent"]["inputTranscription"]["text"] | "";
+                if (!speakOnlyMode && heard.length() && liveInputTranscript.length() < 128) {
+                    liveInputTranscript += heard.substring(0, 128 - liveInputTranscript.length());
+                }
                 JsonObject toolCall = doc["toolCall"].as<JsonObject>();
                 if (!toolCall.isNull() && toolCall["functionCalls"].is<JsonArray>()) {
                     if (speakOnlyMode) {
@@ -1449,12 +1456,15 @@ private:
                             acao.trim();
                             acao.toLowerCase();
                             String fact = fnArgs["fato"] | "";
-                            if (acao == "confirmar") {
-                                memory.handleConversationMemory("confirme a memoria", toolResult);
-                            } else if (acao == "cancelar") {
-                                memory.handleConversationMemory("cancele a memoria", toolResult);
+                            if (acao == "confirmar" || acao == "cancelar") {
+                                const char* expected = acao == "confirmar" ? "confirme a memoria" : "cancele a memoria";
+                                if (MemoryManager::normalizeMemoryCommand(liveInputTranscript) == expected) {
+                                    memory.handleConversationMemory(liveInputTranscript, toolResult);
+                                } else {
+                                    toolResult = String("Para continuar, diga: ") + expected;
+                                }
                             } else if (acao == "limpar") {
-                                toolResult = tools.toolSalvarMemoria("limpar", "");
+                                toolResult = "A limpeza de memorias exige confirmacao pela interface de texto.";
                             } else {
                                 toolResult = memory.proposeConversationMemory(fact);
                             }
@@ -1494,6 +1504,7 @@ private:
                         liveAbortPlayback = false;
                         liveTurnEnded = false;
                         liveTranscript = "";
+                        liveInputTranscript = "";
                         voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
                         lastActivityMs = millis();
                     }
@@ -1523,6 +1534,7 @@ private:
                         }
                         String spoken = sanitizeTranscript(liveTranscript);
                         liveTranscript = "";
+                        liveInputTranscript = "";
                         if (spoken.length() > 0) {
                             serialPrintf("EVT:SAY=%s\n", spoken.c_str());
                         }

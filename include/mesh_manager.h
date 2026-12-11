@@ -41,6 +41,7 @@ struct MeshPeer {
 
 struct PendingMeshDialog {
     bool active = false;
+    String conversationId;
     String fromId = "";
     String fromName = "";
     String topic = "";
@@ -119,8 +120,143 @@ private:
     unsigned long lastHelloReplyMs = 0;
     unsigned long lastPeerPruneMs = 0;
     unsigned long lastDialogMs = 0;
+    String dialogId;
+    String dialogPeer;
+    int expectedDialogTurn = 0;
+    uint32_t dialogStartedAt = 0;
+    struct Choreography {
+        String mode;
+        String from;
+        String ownChoice;
+        String peerChoice;
+        uint32_t scheduledAt = 0;
+    };
+    Choreography choreography[4];
+    String pendingRoundId;
+    String pendingRoundChoice;
+    String pendingRoundPeer;
+    uint32_t roundStartedAt = 0;
     PendingMeshDialog pendingDialog;
     DialogResponderFn dialogResponder;
+    struct Delivery {
+        String id;
+        String target;
+        String packet;
+        uint32_t changedAt = 0;
+        uint8_t attempts = 0;
+        const char* status = nullptr;
+    };
+    Delivery deliveries[6];
+    struct Receipt {
+        String key;
+        String roundChoice;
+        int roundDelay = 0;
+    };
+    Receipt acknowledgedMessages[32];
+    size_t acknowledgementCursor = 0;
+
+    void updateDelivery(Delivery& delivery, const char* status) {
+        delivery.status = status;
+        delivery.changedAt = millis();
+        Serial.printf("EVT:MESH_RESULT=%s,%s\n", delivery.id.c_str(), status);
+    }
+
+    bool sendReliableCommand(JsonDocument& packet, const String& target) {
+        const String id = packet["msg_id"] | "";
+        if (target == "*" || isTargetForMe(target)) {
+            if (target == "*") sendUdpPacket(packet, target);
+            markOrCheckSeen(id);
+            return true;
+        }
+        const auto peer = std::find_if(peers.begin(), peers.end(), [&target](const MeshPeer& entry) {
+            return entry.authenticated && (entry.id.equalsIgnoreCase(target) ||
+                                           entry.name.equalsIgnoreCase(target));
+        });
+        if (peer == peers.end()) return false;
+        Delivery* available = nullptr;
+        for (auto& delivery : deliveries) {
+            if (delivery.id == id && deliveryStatus(id)) return delivery.target == peer->id;
+            if (!available && (!delivery.status ||
+                (!delivery.packet.length() && millis() - delivery.changedAt >= 30000UL))) {
+                available = &delivery;
+            }
+        }
+        if (!available || id.isEmpty()) return false;
+        *available = Delivery{};
+        available->id = id;
+        available->target = peer->id;
+        if (!serializeJson(packet, available->packet)) return false;
+        available->attempts = 1;
+        updateDelivery(*available, "waiting_confirmation");
+        sendUdpPacket(packet, available->target);
+        markOrCheckSeen(id);
+        return true;
+    }
+
+    void maintainDeliveries() {
+        for (auto& delivery : deliveries) {
+            if (!delivery.packet.length() || millis() - delivery.changedAt < 750UL) continue;
+            if (delivery.attempts >= 3) {
+                delivery.packet = "";
+                updateDelivery(delivery, "unknown");
+                continue;
+            }
+            JsonDocument packet;
+            if (!deserializeJson(packet, delivery.packet)) sendUdpPacket(packet, delivery.target);
+            ++delivery.attempts;
+            delivery.changedAt = millis();
+        }
+    }
+
+    void acknowledgeCommand(const String& source, const String& senderIp, const String& id) {
+        JsonDocument acknowledgement;
+        acknowledgement["type"] = "ACK";
+        acknowledgement["ack_id"] = id;
+        sendUdpPacket(acknowledgement, source, senderIp);
+    }
+
+    void replyWithRoundChoice(const String& source, const String& senderIp, const String& id,
+                              const String& choice, int delayMs) {
+        JsonDocument result;
+        result["type"] = "CHOREO_RESULT";
+        result["round_id"] = id;
+        result["choice"] = choice;
+        result["delay_ms"] = delayMs;
+        sendUdpPacket(result, source, senderIp);
+    }
+
+    void confirmDelivery(const String& id, const String& source) {
+        for (auto& delivery : deliveries) {
+            if (delivery.packet.length() && delivery.id == id && delivery.target == source) {
+                delivery.packet = "";
+                updateDelivery(delivery, "confirmed");
+                break;
+            }
+        }
+    }
+
+    bool queueChoreography(const String& mode, const String& from, const String& ownChoice,
+                           const String& peerChoice, uint32_t delayMs) {
+        for (auto& gesture : choreography) {
+            if (!gesture.mode.isEmpty()) continue;
+            gesture.mode = mode;
+            gesture.from = from;
+            gesture.ownChoice = ownChoice;
+            gesture.peerChoice = peerChoice;
+            gesture.scheduledAt = millis() + delayMs;
+            return true;
+        }
+        return false;
+    }
+
+    void maintainChoreography() {
+        for (auto& gesture : choreography) {
+            if (gesture.mode.isEmpty() ||
+                static_cast<int32_t>(millis() - gesture.scheduledAt) < 0) continue;
+            executeChoreo(gesture.mode, gesture.from, gesture.peerChoice, false, gesture.ownChoice);
+            gesture = Choreography{};
+        }
+    }
 
     static String generateMsgId() {
         uint32_t a = esp_random();
@@ -244,6 +380,7 @@ private:
                     }
                 }
             }
+            return;
         }
 
         IPAddress bcast = WiFi.broadcastIP();
@@ -465,10 +602,11 @@ private:
         }
 
         const String msgId = pkt["msg_id"] | "";
-        if (msgId.isEmpty() || markOrCheckSeen(msgId)) return;
+        if (msgId.isEmpty()) return;
         String target = pkt["to"] | "*";
 
         if (ptype == "HELLO") {
+            if (markOrCheckSeen(msgId)) return;
             upsertPeer(pkt, senderIp, true);
             bool isReply = pkt["reply"] | false;
             unsigned long now = millis();
@@ -480,8 +618,27 @@ private:
         }
 
         if (!isTargetForMe(target)) return;
+        if (ptype == "ACK") {
+            if (target != nvs.getDeviceId()) return;
+            confirmDelivery(pkt["ack_id"] | "", src);
+            return;
+        }
+        const bool unicast = target != "*";
+        const String receiptKey = src + "/" + msgId;
+        if (unicast) {
+            for (const auto& receipt : acknowledgedMessages) {
+                if (receipt.key == receiptKey) {
+                    if (receipt.roundChoice.isEmpty()) acknowledgeCommand(src, senderIp, msgId);
+                    else replyWithRoundChoice(src, senderIp, msgId, receipt.roundChoice, receipt.roundDelay);
+                    return;
+                }
+            }
+        }
+        for (const auto& seen : seenMsgIds) if (seen == receiptKey) return;
 
         String fromName = pkt["from_name"] | src;
+        String roundReply;
+        int roundDelay = 0;
         if (ptype == "EMOTION_CHAIN") {
             executeEmotionChain(pkt["emotion"] | "HAPPY");
         } else if (ptype == "INTERCOM") {
@@ -489,23 +646,69 @@ private:
         } else if (ptype == "SQUAD_SYNC") {
             executeSquadSync(pkt["kind"] | "", pkt);
         } else if (ptype == "CHOREO") {
-            executeChoreo(pkt["mode"] | "wave_rgb", fromName, pkt["choice"] | "", false);
+            const String mode = pkt["mode"] | "";
+            if (mode != "wave_rgb" && mode != "eye_pass" && mode != "rps_game") return;
+            const int delayMs = constrain(static_cast<int>(pkt["delay_ms"] | 180), 0, 2000);
+            const String peerChoice = pkt["choice"] | "";
+            String ownChoice;
+            if (mode == "rps_game") {
+                if (rpsChoiceIndex(peerChoice) < 0) return;
+                ownChoice = rpsChoiceName(esp_random() % 3);
+            }
+            if (!queueChoreography(mode, fromName, ownChoice, peerChoice, delayMs)) return;
+            if (mode == "rps_game") {
+                roundReply = ownChoice;
+                roundDelay = delayMs;
+                replyWithRoundChoice(src, senderIp, msgId, roundReply, roundDelay);
+            }
+        } else if (ptype == "CHOREO_RESULT") {
+            const String roundId = pkt["round_id"] | "";
+            const String choice = pkt["choice"] | "";
+            if (pendingRoundId.isEmpty() || roundId != pendingRoundId ||
+                millis() - roundStartedAt >= 6000UL ||
+                (pendingRoundPeer != "*" && pendingRoundPeer != src) || rpsChoiceIndex(choice) < 0) return;
+            if (!queueChoreography("rps_game", fromName, pendingRoundChoice, choice,
+                                   constrain(static_cast<int>(pkt["delay_ms"] | 180), 0, 2000))) return;
+            pendingRoundId = "";
+            confirmDelivery(roundId, src);
         } else if (ptype == "DIALOG_TURN") {
             int turn = pkt["turn"] | 1;
             int maxTurns = constrain((int)(pkt["max_turns"] | MESH_MAX_DIALOG_TURNS), 1, MESH_MAX_DIALOG_TURNS);
-            if (turn > maxTurns) return;
+            const String conversation = pkt["dialog_id"] | "";
+            if (conversation.isEmpty() || conversation.length() > 64 || turn < 1 ||
+                turn > maxTurns || pendingDialog.active || dialogTaskRunning.load()) return;
             unsigned long now = millis();
-            if (turn == 1 && lastDialogMs > 0 && (now - lastDialogMs) < MESH_DIALOG_COOLDOWN_MS) {
-                return;
+            if (turn == 1) {
+                if (lastDialogMs > 0 && now - lastDialogMs < MESH_DIALOG_COOLDOWN_MS) return;
+                dialogId = conversation;
+                dialogPeer = src;
+                dialogStartedAt = now;
+            } else {
+                if (now - dialogStartedAt >= 90000UL || conversation != dialogId ||
+                    turn != expectedDialogTurn || (dialogPeer != "*" && dialogPeer != src)) return;
+                dialogPeer = src;
             }
             lastDialogMs = now;
+            expectedDialogTurn = turn + 2;
             pendingDialog.active = true;
+            pendingDialog.conversationId = conversation;
             pendingDialog.fromId = src;
             pendingDialog.fromName = fromName;
             pendingDialog.topic = pkt["topic"] | "como esta o dia hoje";
             pendingDialog.prevMsg = pkt["message"] | "";
             pendingDialog.turn = turn;
             pendingDialog.maxTurns = maxTurns;
+        } else {
+            return;
+        }
+        markOrCheckSeen(receiptKey);
+        if (unicast) {
+            auto& receipt = acknowledgedMessages[acknowledgementCursor];
+            receipt.key = receiptKey;
+            receipt.roundChoice = roundReply;
+            receipt.roundDelay = roundDelay;
+            acknowledgementCursor = (acknowledgementCursor + 1) % 32;
+            if (roundReply.isEmpty() && ptype != "CHOREO_RESULT") acknowledgeCommand(src, senderIp, msgId);
         }
     }
 
@@ -596,6 +799,19 @@ public:
         Serial.printf("EVT:MESH=%s\n", getPeersJson().c_str());
     }
 
+    String newOperationId() const { return generateMsgId(); }
+
+    const char* deliveryStatus(const String& id) const {
+        if (id.isEmpty()) return nullptr;
+        for (const auto& delivery : deliveries) {
+            if (delivery.id == id && delivery.status &&
+                (delivery.packet.length() || millis() - delivery.changedAt < 30000UL)) {
+                return delivery.status;
+            }
+        }
+        return nullptr;
+    }
+
     String handleApiAction(JsonObjectConst req, bool& okOut) {
         if (loopOwner && xTaskGetCurrentTaskHandle() == loopOwner) {
             return handleApiActionOnLoop(req, okOut);
@@ -614,6 +830,7 @@ private:
         if (target.length() == 0) target = "*";
         String msgId = req["msg_id"] | "";
         msgId.trim();
+        if (msgId.isEmpty()) msgId = generateMsgId();
 
         if (action == "discover") {
             broadcastHello();
@@ -624,19 +841,37 @@ private:
             okOut = false;
             return "Configure a chave da malha antes de enviar comandos.";
         }
-        if (target != "*" && !isTargetForMe(target)) {
-            auto peer = std::find_if(peers.begin(), peers.end(), [&target](const MeshPeer& p) {
-                return p.id.equalsIgnoreCase(target) || p.name.equalsIgnoreCase(target);
-            });
-            if (peer != peers.end() && !peer->authenticated) {
+        if (target != "*" && !target.equalsIgnoreCase(nvs.getDeviceId())) {
+            const MeshPeer* byName = nullptr;
+            bool ambiguous = false;
+            for (const auto& peer : peers) {
+                if (peer.id.equalsIgnoreCase(target)) {
+                    byName = &peer;
+                    ambiguous = false;
+                    break;
+                }
+                if (peer.name.equalsIgnoreCase(target)) {
+                    ambiguous = ambiguous || byName || target.equalsIgnoreCase(nvs.getDeviceName());
+                    byName = &peer;
+                }
+            }
+            if (ambiguous) {
                 okOut = false;
-                return "Peer legado: apenas presenca.";
+                return "Nome de destino ambiguo. Informe o ID do robo.";
+            }
+            if (byName) {
+                if (!byName->authenticated) {
+                    okOut = false;
+                    return "Peer legado: apenas presenca.";
+                }
+                target = byName->id;
             }
         }
 
-        if (msgId.length() > 0 && markOrCheckSeen(msgId)) {
-            return "Acao LAN ja aplicada (deduplicada).";
+        for (const auto& seen : seenMsgIds) {
+            if (seen == msgId) return "Solicitacao LAN ja registrada (deduplicada).";
         }
+        if (deliveryStatus(msgId)) return "Solicitacao LAN ja registrada (deduplicada).";
 
         if (action == "emotion") {
             String emo = req["emotion"] | "HAPPY";
@@ -645,7 +880,10 @@ private:
             pkt["type"] = "EMOTION_CHAIN";
             if (msgId.length() > 0) pkt["msg_id"] = msgId;
             pkt["emotion"] = emo;
-            sendUdpPacket(pkt, target);
+            if (!sendReliableCommand(pkt, target)) {
+                okOut = false;
+                return "Destino indisponivel ou fila de confirmacoes cheia.";
+            }
             if (isTargetForMe(target)) {
                 executeEmotionChain(emo);
             }
@@ -664,7 +902,10 @@ private:
             pkt["type"] = "INTERCOM";
             if (msgId.length() > 0) pkt["msg_id"] = msgId;
             pkt["message"] = msg;
-            sendUdpPacket(pkt, target);
+            if (!sendReliableCommand(pkt, target)) {
+                okOut = false;
+                return "Destino indisponivel ou fila de confirmacoes cheia.";
+            }
             if (isTargetForMe(target)) {
                 executeIntercom(nvs.getDeviceName(), msg);
             }
@@ -683,7 +924,10 @@ private:
             if (req["break"].is<int>()) data["break"] = req["break"].as<int>();
             if (req["camera"].is<const char*>()) data["camera"] = req["camera"].as<String>();
             if (req["summary"].is<const char*>()) data["summary"] = req["summary"].as<String>();
-            sendUdpPacket(pkt, target);
+            if (!sendReliableCommand(pkt, target)) {
+                okOut = false;
+                return "Destino indisponivel ou fila de confirmacoes cheia.";
+            }
             if (isTargetForMe(target)) {
                 executeSquadSync(kind, req);
             }
@@ -706,14 +950,29 @@ private:
             JsonDocument pkt;
             pkt["type"] = "DIALOG_TURN";
             if (msgId.length() > 0) pkt["msg_id"] = msgId;
+            pkt["dialog_id"] = msgId;
             pkt["turn"] = 1;
             pkt["max_turns"] = maxTurns;
             pkt["topic"] = topic;
-            sendUdpPacket(pkt, target);
+            if (!sendReliableCommand(pkt, target)) {
+                okOut = false;
+                return "Destino indisponivel ou fila de confirmacoes cheia.";
+            }
+            dialogId = msgId;
+            dialogPeer = target;
+            for (const auto& peer : peers) {
+                if (peer.id.equalsIgnoreCase(target) || peer.name.equalsIgnoreCase(target)) {
+                    dialogPeer = peer.id;
+                    break;
+                }
+            }
+            dialogStartedAt = now;
+            expectedDialogTurn = 2;
 
             // Nao auto-dispara dialogo no proprio remetente quando ja existem colegas na rede
             if (isTargetForMe(target) && peers.empty()) {
                 pendingDialog.active = true;
+                pendingDialog.conversationId = msgId;
                 pendingDialog.fromId = target;
                 pendingDialog.fromName = nvs.getDeviceName();
                 pendingDialog.topic = topic;
@@ -728,8 +987,16 @@ private:
             String mode = req["mode"] | "wave_rgb";
             mode.toLowerCase();
             mode.trim();
+            if (mode != "wave_rgb" && mode != "eye_pass" && mode != "rps_game") {
+                okOut = false;
+                return "Coreografia desconhecida.";
+            }
             String rpsChoice = "";
             if (mode == "rps_game") {
+                if (!pendingRoundId.isEmpty() && millis() - roundStartedAt < 6000UL) {
+                    okOut = false;
+                    return "Ja existe uma rodada em andamento.";
+                }
                 rpsChoice = rpsChoiceName(esp_random() % 3);
             }
             JsonDocument pkt;
@@ -738,11 +1005,29 @@ private:
             pkt["mode"] = mode;
             pkt["delay_ms"] = 180;
             if (rpsChoice.length() > 0) pkt["choice"] = rpsChoice;
-            sendUdpPacket(pkt, target);
-            if (isTargetForMe(target)) {
-                executeChoreo(mode, nvs.getDeviceName(), "", false, rpsChoice);
+            if (!sendReliableCommand(pkt, target)) {
+                okOut = false;
+                return "Destino indisponivel ou fila de confirmacoes cheia.";
             }
-            return String("Coreografia '") + mode + "' executada.";
+            if (mode == "rps_game") {
+                pendingRoundId = msgId;
+                pendingRoundChoice = rpsChoice;
+                pendingRoundPeer = target;
+                for (const auto& peer : peers) {
+                    if (peer.id.equalsIgnoreCase(target) || peer.name.equalsIgnoreCase(target)) {
+                        pendingRoundPeer = peer.id;
+                        break;
+                    }
+                }
+                roundStartedAt = millis();
+            }
+            if (isTargetForMe(target)) {
+                if (!queueChoreography(mode, nvs.getDeviceName(), rpsChoice, "", 180)) {
+                    okOut = false;
+                    return "Fila de coreografias ocupada.";
+                }
+            }
+            return String("Coreografia '") + mode + "' solicitada.";
         }
 
         okOut = false;
@@ -752,6 +1037,8 @@ private:
 public:
     void update() {
         drainWork();
+        maintainDeliveries();
+        maintainChoreography();
         if (!nvs.isWifiConnected()) {
             udpStarted = false;
             return;
@@ -859,6 +1146,7 @@ private:
             if (d.turn < d.maxTurns) {
                 JsonDocument nextPkt;
                 nextPkt["type"] = "DIALOG_TURN";
+                nextPkt["dialog_id"] = d.conversationId;
                 nextPkt["turn"] = d.turn + 1;
                 nextPkt["max_turns"] = d.maxTurns;
                 nextPkt["topic"] = d.topic;

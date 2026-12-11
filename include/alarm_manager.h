@@ -275,11 +275,6 @@ public:
         ringing = false;
         display.clearAlarmRingWidget();
         Serial.println("EVT:WIDGET={\"type\":\"NONE\"}");
-        if (currentState == STATE_ALERT) {
-            setRobotState(STATE_IDLE);
-        }
-        setRobotEmotion(EMO_NEUTRAL);
-        led.setStateMode();
         emitAlarmsPacket();
         sendTelemetryPacket();
         Serial.println("EVT:LOG=Alarme silenciado.");
@@ -345,8 +340,6 @@ public:
                 speakOutLoud(String("Atencao! Alarme das ") + hhmm + ": " + labels + "!");
             }
             notifyUserActivity();
-            setRobotState(STATE_ALERT);
-            setRobotEmotion(EMO_SURPRISED);
             display.showAlarmRingWidget(hhmm, labels);
 
             event["type"] = "ALARM_RING";

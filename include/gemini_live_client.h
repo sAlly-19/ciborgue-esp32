@@ -5,6 +5,7 @@
 #include <atomic>
 #include <WiFi.h>
 #include "gemini_tls.h"
+#include "serial_io.h"
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -219,10 +220,14 @@ public:
         tlsClient.setTimeout(4);
         tlsClient.setHandshakeTimeout(4);
         const char* host = "generativelanguage.googleapis.com";
-        if (!tlsClient.connect(host, 443, 4000)) {
-            Serial.println("EVT:LOG=[Live] Falha ao abrir TLS em generativelanguage.googleapis.com:443.");
-            tlsClient.stop();
-            return false;
+        {
+            TlsNetGuard handshakeGuard(pdMS_TO_TICKS(400));
+            if (!handshakeGuard.acquired() || (canceled && canceled->load())) return false;
+            if (!tlsClient.connect(host, 443, 4000)) {
+                Serial.println("EVT:LOG=[Live] Falha ao abrir TLS em generativelanguage.googleapis.com:443.");
+                tlsClient.stop();
+                return false;
+            }
         }
         if (canceled && canceled->load()) {
             disconnect();

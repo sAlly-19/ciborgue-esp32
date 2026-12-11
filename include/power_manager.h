@@ -23,7 +23,6 @@
 extern volatile bool animPaused;
 extern volatile bool animIsParked;
 extern void setRobotState(RobotState newState);
-extern void triggerPhysicalVoiceListen();
 extern void setRobotEmotion(FaceEmotion newEmotion);
 extern void sendTelemetryPacket();
 extern void setDeskClockMode(bool active);
@@ -86,10 +85,7 @@ private:
                             setRobotEmotion(EMO_NEUTRAL);
                         } else {
                             registerActivity();
-#if ENABLE_PHYSICAL_AUDIO
-                            triggerPhysicalVoiceListen();
-                            Serial.println("EVT:LOG=Botão BOOT: iniciando escuta de voz no microfone INMP441...");
-#else
+#if !ENABLE_PHYSICAL_AUDIO
                             bool nextMute = !nvs.isSfxMuted();
                             nvs.saveSfxMuted(nextMute);
                             if (!nextMute) {

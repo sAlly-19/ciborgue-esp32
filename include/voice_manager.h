@@ -303,6 +303,7 @@ private:
     MicCaptureRing<VOICE_SAMPLE_RATE * (VOICE_PREROLL_MS + VoiceConnectionTiming::TimeoutMs) / 1000U> micRing;
     MicCaptureRing<80000U> wakeRing;
     WakeWordEngine wakeEngine;
+    std::atomic<bool> voiceReady{false};
     TaskHandle_t livePlayTaskHandle = nullptr;
     TaskHandle_t micCaptureTaskHandle = nullptr;
     uint8_t* pcmDecodeBuf = nullptr;
@@ -467,7 +468,6 @@ private:
     int16_t* recordBuf = nullptr;
     size_t maxRecordSamples = 0;
 
-    volatile bool manualListenRequested = false;
     volatile bool micDiagRequested = false;
     volatile bool micListening = false;
     volatile bool ttsSpeaking = false;
@@ -1016,13 +1016,7 @@ private:
 
         reply.replace("\n", " ");
         reply.trim();
-        if (reply == "[WAKE]") {
-            Serial.println("EVT:LOG=[Voice] Wake word Ciborgue detectada -> abrindo escuta ativa!");
-            followUpUntilMs = millis() + 7000UL;
-            manualListenRequested = true;
-            return;
-        }
-        if (reply == "[IGNORE]" || (requireWakeWord && reply.length() == 0)) {
+        if (reply == "[WAKE]" || reply == "[IGNORE]" || (requireWakeWord && reply.isEmpty())) {
             Serial.println("EVT:LOG=[Voice] Audio ambiente ignorado (sem wake word Ciborgue).");
             if (currentState == STATE_THINK || currentState == STATE_LISTEN) {
                 setRobotState(STATE_IDLE);
@@ -1044,10 +1038,12 @@ private:
     }
 
     static void micTaskEntry(void* arg) {
-        static_cast<VoiceManager*>(arg)->micTaskLoop();
+        auto* voice = static_cast<VoiceManager*>(arg);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        voice->micTaskLoop();
     }
 
-    String buildLiveSystemPrompt(bool openedManually, bool speakOnlyMode = false) {
+    String buildLiveSystemPrompt(bool speakOnlyMode) {
         if (speakOnlyMode) {
             return "Você é o Ciborgue, um robô de mesa em português do Brasil. "
                    "Fale em voz alta de forma natural e expressiva apenas a mensagem solicitada pelo usuário, sem comentários extras e sem markdown.";
@@ -1056,15 +1052,12 @@ private:
                    "Fale de forma natural, expressiva e concisa (sem markdown). "
                    "Use suas ferramentas sempre que pedirem: hora/data, mudar cor de LED, mudar expressão do rosto (50 faces, ex: bravo=ANGRY, feliz=HAPPY, chavoso/oculos=COOL, anjinho=ANGEL, lingua=TONGUE_OUT, rindo muito=LAUGHING_HARD, dormindo=SLEEPY, sapeca=MALICE, piscando=WINK, apaixonado=LOVE, chorando=SAD), "
                    "definir ou cancelar timer, alarme/despertador, Pomodoro, tarefas, salvar/confirmar/cancelar/limpar memória, clima, briefing do dia, modo sono (dormir/eco/acordar), relógio de mesa, humor do robô, áudio/volume, câmeras, controlar computador, rede Multi-Ciborgues ou abrir portal Wi-Fi. ";
-        if (!openedManually) {
-            p += "Se ouvir apenas música de fundo, TV ou conversa que não chama pelo nome Ciborgue, fique completamente em silêncio e não gere áudio até falarem 'Ciborgue'. ";
-        }
         p += memory.buildContextForGemini();
         p += personality.buildContextForGemini();
         return p;
     }
 
-    void extractAndStripInlineAudio(char* msgPtr, size_t& msgLen, bool wakeConfirmed,
+    void extractAndStripInlineAudio(char* msgPtr, size_t& msgLen,
                                     bool& gotAudioTurn, bool& loggedFirstAudio,
                                     unsigned long tPromptSent,
                                     unsigned long& lastActivityMs) {
@@ -1110,15 +1103,13 @@ private:
                         liveTurnEnded = false;
                         playbackFinished.store(false);
                         liveRing.push(reinterpret_cast<const int16_t*>(pcmDecodeBuf), frames);
-                        if (wakeConfirmed) {
-                            gotAudioTurn = true;
-                            if (!loggedFirstAudio) {
-                                loggedFirstAudio = true;
-                                Serial.printf("EVT:LOG=[Live] Primeiro audio em %lums\n",
-                                              (unsigned long)(millis() - tPromptSent));
-                            }
-                            lastActivityMs = millis();
+                        gotAudioTurn = true;
+                        if (!loggedFirstAudio) {
+                            loggedFirstAudio = true;
+                            Serial.printf("EVT:LOG=[Live] Primeiro audio em %lums\n",
+                                          (unsigned long)(millis() - tPromptSent));
                         }
+                        lastActivityMs = millis();
                     }
                     off += chunkB64;
                 }
@@ -1132,14 +1123,6 @@ private:
         }
     }
 
-    static bool containsWakeWord(String s) {
-        s.toLowerCase();
-        return s.indexOf("ciborg") >= 0 || s.indexOf("cyborg") >= 0 ||
-               s.indexOf("siborg") >= 0 || s.indexOf("seborg") >= 0 ||
-               s.indexOf("cibor") >= 0 || s.indexOf("cibór") >= 0 ||
-               s.indexOf("ceborg") >= 0 || s.indexOf("seaborg") >= 0;
-    }
-
     static String sanitizeTranscript(String s) {
         s.replace("<no speech detected>", "");
         s.replace("{pause}", "");
@@ -1151,7 +1134,9 @@ private:
     }
 
     static void livePlayTaskEntry(void* arg) {
-        static_cast<VoiceManager*>(arg)->livePlayTaskLoop();
+        auto* voice = static_cast<VoiceManager*>(arg);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        voice->livePlayTaskLoop();
     }
 
     void livePlayTaskLoop() {
@@ -1250,9 +1235,9 @@ private:
         }
     }
 
-    void runLiveSession(bool openedManually, const String& initialTextPrompt = "", bool exitAfterFirstTurn = false, bool wakeWordTriggered = false) {
+    void runLiveSession(bool wakeWordTriggered, const String& initialTextPrompt = "") {
         // Do not open the cloud stream before a local wake or an explicit request.
-        if (!openedManually && !wakeWordTriggered && initialTextPrompt.isEmpty()) return;
+        if (!wakeWordTriggered && initialTextPrompt.isEmpty()) return;
         ++voiceSession;
         ++playbackEpoch;
         micOverflow.store(false);
@@ -1269,40 +1254,25 @@ private:
         }
         if (!nvs.isWifiConnected() || !nvs.hasGeminiKey()) {
             micStreamActive = false;
-            if (wakeWordTriggered || openedManually) {
+            if (wakeWordTriggered) {
                 voiceFailure(nvs.isWifiConnected() ? "missing_key" : "offline", true);
             }
             finishLiveSession(false);
             return;
         }
 
-        bool wakeConfirmed = (openedManually || wakeWordTriggered || initialTextPrompt.length() > 0);
         liveRing.clear();
         liveTurnEnded = false;
         liveAbortPlayback = false;
-        livePlaybackEnabled = wakeConfirmed;
+        livePlaybackEnabled = true;
         liveSessionActive = true;
-        micListening = true;
+        micListening = wakeWordTriggered;
 
-        if (openedManually && initialTextPrompt.length() == 0) {
-            micCapturePaused = true;
-            micRing.clear();
-            micStreamActive = true;
-            notifyUserActivity();
-            setRobotState(STATE_LISTEN);
-            display.setSubtitle("Ouvindo...");
-            sfx.play(SFX_WAKE, 0.7f);
-            sfx.waitIdle(260);
-            delay(90);
-            micRing.clear();
-            micHeardSpeechInTurn = false;
-            micLastVoiceMs = millis();
-            micCapturePaused = false;
-        } else if (initialTextPrompt.length() > 0) {
+        if (!wakeWordTriggered) {
             micStreamActive = false;
             micCapturePaused = true;
             micRing.clear();
-        } else if (wakeWordTriggered) {
+        } else {
             // Wake word offline Edge Impulse confirmou "Ciborgue":
             // mantem preroll + captura continua para aceitar "Ciborgue, pergunta" ou "Ciborgue -> bipe -> pergunta"
             notifyUserActivity();
@@ -1312,25 +1282,20 @@ private:
             sfx.play(SFX_WAKE, 0.55f);
             micCapturePaused = false;
             micStreamActive = true;
-        } else {
-            // Fallback VAD ja preencheu micRing com 700ms de preroll e continua capturando durante o handshake TLS
-            micCapturePaused = false;
-            micStreamActive = true;
+
         }
 
         unsigned long tConn0 = millis();
-        const bool speakOnlyMode = (initialTextPrompt.length() > 0 && exitAfterFirstTurn);
-        String sysPrompt = buildLiveSystemPrompt(openedManually || wakeWordTriggered, speakOnlyMode);
+        const bool speakOnlyMode = !wakeWordTriggered;
+        String sysPrompt = buildLiveSystemPrompt(speakOnlyMode);
         if (!connectLive(sysPrompt, !speakOnlyMode)) {
             finishLiveSession(false);
             return;
         }
-        if (wakeConfirmed) {
-            if (speakOnlyMode) {
-                voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
-            } else {
-                voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-            }
+        if (speakOnlyMode) {
+            voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
+        } else {
+            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
         }
 
         serialPrintf("EVT:LOG=[Live] Conectado em %lums (buffer mic=%ums).\n",
@@ -1348,20 +1313,33 @@ private:
         bool replyHadAudio = false;
         uint32_t serverTurnEndedAt = 0;
         bool loggedFirstAudio = false;
-        bool sentEndStream = false;
         bool sleepRequestedInSession = false;
-        String inputTranscript = "";
         String liveTranscript = "";
 
         unsigned long sessionStartMs = millis();
         unsigned long lastActivityMs = sessionStartMs;
-        bool forceExitSession = false;
+        unsigned long processingStartedMs = sessionStartMs;
         const char* sessionFailure = nullptr;
 
-        while (liveClient.isConnected() && !forceExitSession) {
+        auto markProcessing = [&]() {
+            if (voiceTurn.phase() == VoiceTurn::Listening) {
+                processingStartedMs = millis();
+                tPromptSent = processingStartedMs;
+                loggedFirstAudio = false;
+                voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
+            }
+            lastActivityMs = millis();
+        };
+
+        while (liveClient.isConnected()) {
             unsigned long now = millis();
-            if (!wakeConfirmed && (now - sessionStartMs) > 9500UL) {
-                serialWriteLine("EVT:LOG=[Live] Ignorado silenciosamente (timeout sem Ciborgue).");
+            if (now - sessionStartMs >= LIVE_SESSION_MAX_MS) {
+                serialPrintf("EVT:LOG=[Live] sessao=%lu status=limit\n", (unsigned long)voiceSession);
+                break;
+            }
+            if (voiceTurn.phase() == VoiceTurn::Processing &&
+                now - processingStartedMs >= LIVE_PROCESSING_MAX_MS) {
+                sessionFailure = "turn_timeout";
                 break;
             }
             if (!nvs.isWifiConnected() || micOverflow.load() || playbackFailed.load()) {
@@ -1369,7 +1347,7 @@ private:
                                  micOverflow.load() ? "mic_buffer" : "audio_output";
                 break;
             }
-            if (playbackStarted.exchange(false) && wakeConfirmed) {
+            if (playbackStarted.exchange(false)) {
                 resetMicTurn();
                 micSpeechCandidate.store(false);
                 voicePhase(VoiceTurn::Reply, STATE_SPEAK, "Respondendo...");
@@ -1383,7 +1361,7 @@ private:
                 }
                 if (finished || silent) {
                     uint32_t endedAt = finished ? playbackEndedAt.load() : serverTurnEndedAt;
-                    if (exitAfterFirstTurn || sleepRequestedInSession) break;
+                    if (speakOnlyMode || sleepRequestedInSession) break;
                     voicePhase(VoiceTurn::Continuation, STATE_LISTEN, "Ouvindo...");
                     voiceTurn.openContinuation(endedAt);
                     serialPrintf("EVT:LOG=[Live] sessao=%lu fim_audio_ms=%lu\n",
@@ -1391,7 +1369,7 @@ private:
                     replyPending = false;
                 }
             }
-            if (voiceTurn.phase() == VoiceTurn::Continuation && !manualListenRequested) {
+            if (voiceTurn.phase() == VoiceTurn::Continuation) {
                 bool confirmed = micSpeechConfirmed.load();
                 bool candidate = micSpeechCandidate.load();
                 uint32_t startedAt = micSpeechStartedAt.load();
@@ -1407,7 +1385,7 @@ private:
                         break;
                     }
                 }
-            } else if (voiceTurn.phase() != VoiceTurn::Continuation && !replyPending &&
+            } else if (voiceTurn.phase() == VoiceTurn::Listening && !replyPending &&
                        !ttsSpeaking && !livePlayActive && liveRing.available() == 0 &&
                        (now - lastActivityMs) >= LIVE_SESSION_IDLE_MS &&
                        !(micHeardSpeechInTurn && (now - micLastVoiceMs) < 2200U)) {
@@ -1416,7 +1394,7 @@ private:
 
             // 1. Drena mensagens WebSocket pendentes sem bloquear a captura I2S
             bool drainedAnyMsg = false;
-            for (int drainIdx = 0; drainIdx < 16; ++drainIdx) {
+            for (int drainIdx = 0; drainIdx < 16 && millis() - sessionStartMs < LIVE_SESSION_MAX_MS; ++drainIdx) {
                 char* msgPtr = nullptr;
                 size_t msgLen = 0;
                 int rc = liveClient.pollMessage(msgPtr, msgLen);
@@ -1425,13 +1403,14 @@ private:
                 if (!msgPtr || msgLen == 0) continue;
 
                 if (strstr(msgPtr, "\"inlineData\"") != nullptr) {
-                    extractAndStripInlineAudio(msgPtr, msgLen, wakeConfirmed,
+                    markProcessing();
+                    extractAndStripInlineAudio(msgPtr, msgLen,
                                                gotAudioTurn, loggedFirstAudio,
                                                tPromptSent, lastActivityMs);
                 }
 
                 bool hasControlKeys = (strstr(msgPtr, "\"toolCall\"") != nullptr) ||
-                                      (strstr(msgPtr, "\"inputTranscription\"") != nullptr) ||
+                                      (strstr(msgPtr, "\"voiceActivity\"") != nullptr) ||
                                       (strstr(msgPtr, "\"outputTranscription\"") != nullptr) ||
                                       (strstr(msgPtr, "\"turnComplete\"") != nullptr) ||
                                       (strstr(msgPtr, "\"generationComplete\"") != nullptr) ||
@@ -1446,12 +1425,18 @@ private:
                     continue;
                 }
 
+                const char* voiceActivity = doc["voiceActivity"]["type"] | "";
+                if (strcmp(voiceActivity, "ACTIVITY_END") == 0) {
+                    markProcessing();
+                }
+
                 JsonObject toolCall = doc["toolCall"].as<JsonObject>();
                 if (!toolCall.isNull() && toolCall["functionCalls"].is<JsonArray>()) {
-                    if (!wakeConfirmed || speakOnlyMode) {
+                    if (speakOnlyMode) {
                         // Nao executa ferramentas enquanto o usuario nao chamou pelo nome
                         continue;
                     }
+                    markProcessing();
                     JsonDocument respDoc;
                     JsonArray fnResps = respDoc["toolResponse"]["functionResponses"].to<JsonArray>();
                     for (JsonObject fc : toolCall["functionCalls"].as<JsonArray>()) {
@@ -1497,18 +1482,6 @@ private:
 
                 JsonObject sc = doc["serverContent"].as<JsonObject>();
                 if (!sc.isNull()) {
-                    if (sc["inputTranscription"]["text"].is<const char*>()) {
-                        String inPart = sc["inputTranscription"]["text"].as<String>();
-                        inputTranscript += inPart;
-                        if (!wakeConfirmed && containsWakeWord(inputTranscript)) {
-                            wakeConfirmed = true;
-                            livePlaybackEnabled = true;
-                            notifyUserActivity();
-                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-                            Serial.println("EVT:LOG=[Live] Wake word Ciborgue confirmada!");
-                        }
-                    }
-
                     if (sc["interrupted"].is<bool>() && sc["interrupted"].as<bool>()) {
                         liveAbortPlayback = true;
                         ++playbackEpoch;
@@ -1521,13 +1494,12 @@ private:
                         liveAbortPlayback = false;
                         liveTurnEnded = false;
                         liveTranscript = "";
-                        if (wakeConfirmed) {
-                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-                            lastActivityMs = millis();
-                        }
+                        voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
+                        lastActivityMs = millis();
                     }
 
-                    if (wakeConfirmed && sc["outputTranscription"]["text"].is<const char*>()) {
+                    if (sc["outputTranscription"]["text"].is<const char*>()) {
+                        markProcessing();
                         liveTranscript += sc["outputTranscription"]["text"].as<String>();
                         String sub = sanitizeTranscript(liveTranscript);
                         if (sub.length() > 0) {
@@ -1540,23 +1512,15 @@ private:
                     }
 
                     if (sc["turnComplete"].is<bool>() && sc["turnComplete"].as<bool>()) {
-                        if (!wakeConfirmed) {
-                            liveRing.clear();
-                            Serial.println("EVT:LOG=[Live] Ignorado silenciosamente (sem Ciborgue).");
-                            forceExitSession = true;
-                            break;
-                        }
                         replyHadAudio = gotAudioTurn;
                         serverTurnEndedAt = millis();
                         replyPending = true;
                         liveTurnEnded = true;
-                        inputTranscript = "";
                         if (!replyHadAudio || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) {
                             resetMicTurn();
                             micSpeechCandidate.store(false);
                             micRing.clear();
                         }
-                        sentEndStream = false;
                         String spoken = sanitizeTranscript(liveTranscript);
                         liveTranscript = "";
                         if (spoken.length() > 0) {
@@ -1572,58 +1536,21 @@ private:
                 }
             }
 
-            if (forceExitSession || !liveClient.isConnected()) break;
+            if (!liveClient.isConnected()) break;
 
             // 2. Pausa nao-bloqueante durante fala para evitar eco sem perder DMA RX (ignora SFX curto como SFX_WAKE)
             if (ttsSpeaking || livePlayActive || liveRing.available() > 0 || audio.isInSpeechEchoGuard(320)) {
-                if (manualListenRequested) {
-                    manualListenRequested = false;
-                    liveAbortPlayback = true;
-                    ++playbackEpoch;
-                    while (livePlayActive) delay(5);
-                    playbackStarted.store(false);
-                    liveRing.clear();
-                    liveAbortPlayback = false;
-                    liveTurnEnded = false;
-                    liveTranscript = "";
-                    replyPending = false;
-                    gotAudioTurn = false;
-                    playbackFinished.store(false);
-                    micCapturePaused = true;
-                    sfx.play(SFX_WAKE, 0.65f);
-                    sfx.waitIdle(220);
-                    micRing.clear();
-                    resetMicTurn();
-                    micLastVoiceMs = millis();
-                    micCapturePaused = false;
-                    voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-                    lastActivityMs = millis();
-                } else {
-                    micRing.clear();
-                }
+                micRing.clear();
                 lastActivityMs = millis();
                 delay(4);
                 continue;
             }
 
-            if (manualListenRequested) {
-                manualListenRequested = false;
-                micCapturePaused = true;
-                sfx.play(SFX_WAKE, 0.65f);
-                sfx.waitIdle(220);
-                micRing.clear();
-                resetMicTurn();
-                micLastVoiceMs = millis();
-                micCapturePaused = false;
-                voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-                lastActivityMs = millis();
-                continue;
-            }
-
             // 3. Drena audio continuo do micRing (incluindo audio falado durante o handshake TLS)
             bool sentAnyTx = false;
+            if (voiceTurn.phase() == VoiceTurn::Processing) micRing.clear();
             if (!replyPending && initialTextPrompt.length() == 0 && liveTxBuf != nullptr &&
-                voiceTurn.phase() != VoiceTurn::Continuation && voiceTurn.phase() != VoiceTurn::Reply) {
+                voiceTurn.phase() == VoiceTurn::Listening) {
                 for (int txIdx = 0; txIdx < 4; ++txIdx) {
                     size_t avail = micRing.available();
                     size_t chunkGoal = (avail >= 1600U) ? 1600U : (avail >= LIVE_CHUNK_SAMPLES ? (size_t)LIVE_CHUNK_SAMPLES : 0U);
@@ -1635,34 +1562,9 @@ private:
                     }
                 }
 
-                if (micHeardSpeechInTurn) {
-                    unsigned long curMs = millis();
-                    unsigned long silenceMs = curMs - micLastVoiceMs;
-                    if (silenceMs < 1000UL) {
-                        lastActivityMs = curMs;
-                        sentEndStream = false;
-                        if (wakeConfirmed && voiceTurn.phase() == VoiceTurn::Processing && !livePlayActive && liveRing.available() == 0) {
-                            voicePhase(VoiceTurn::Listening, STATE_LISTEN, "Ouvindo...");
-                        }
-                    } else if (silenceMs >= 1100UL && wakeConfirmed && voiceTurn.phase() == VoiceTurn::Listening &&
-                               !livePlayActive && liveRing.available() == 0) {
-                        voicePhase(VoiceTurn::Processing, STATE_THINK, "Pensando...");
-                        tPromptSent = curMs;
-                        loggedFirstAudio = false;
-                    }
-
-                    if (!sentEndStream && silenceMs >= 2200UL && !gotAudioTurn &&
-                        !livePlayActive && liveRing.available() == 0) {
-                        size_t tailAvail = micRing.available();
-                        if (tailAvail > 0 && tailAvail < LIVE_CHUNK_SAMPLES) {
-                            size_t tailPopped = micRing.pop(liveTxBuf, tailAvail);
-                            if (tailPopped > 0) {
-                                sendLiveAudioChunk(liveTxBuf, tailPopped);
-                            }
-                        }
-                        liveClient.sendAudioStreamEnd();
-                        sentEndStream = true;
-                    }
+                const unsigned long captureNow = millis();
+                if (micHeardSpeechInTurn && captureNow - micLastVoiceMs < 1000UL) {
+                    lastActivityMs = captureNow;
                 }
             }
 
@@ -1675,7 +1577,7 @@ private:
             sessionFailure = nvs.isWifiConnected() ? "disconnected" : "offline";
         }
         finishLiveSession(sleepRequestedInSession);
-        if (sessionFailure && wakeConfirmed && !sleepRequestedInSession) {
+        if (sessionFailure && !sleepRequestedInSession) {
             voiceFailure(sessionFailure, true);
             display.setSubtitle("Ciborgue Pronto");
         }
@@ -1716,7 +1618,9 @@ private:
     }
 
     static void micCaptureTaskEntry(void* arg) {
-        static_cast<VoiceManager*>(arg)->micCaptureTaskLoop();
+        auto* voice = static_cast<VoiceManager*>(arg);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        voice->micCaptureTaskLoop();
     }
 
     void micCaptureTaskLoop() {
@@ -1862,7 +1766,7 @@ private:
                     free(speakItem);
                     phrase.trim();
                     if (phrase.length() > 0) {
-                        runLiveSession(true, "Fale em voz alta exatamente isto: " + phrase, true, false);
+                        runLiveSession(false, "Fale em voz alta exatamente isto: " + phrase);
                     }
                     continue;
                 }
@@ -1877,18 +1781,12 @@ private:
                     xSemaphoreGive(liveTestMux);
                 }
                 if (testTxt.length() > 0) {
-                    runLiveSession(true, testTxt, true);
+                    runLiveSession(false, testTxt);
                 }
                 continue;
             }
 
-            if (manualListenRequested) {
-                manualListenRequested = false;
-                runLiveSession(true);
-                continue;
-            }
-
-            if (nvs.isMicVadEnabled() && wakeEngine.isReady() && !liveSessionActive &&
+            if (nvs.isMicVadEnabled() && isWakeReady() && !liveSessionActive &&
                 wakeRing.available() >= WakeWordEngine::SLICE_SAMPLES) {
                 int16_t* sliceBuf = wakeEngine.getSliceBuffer();
                 // Descarta slices atrasados se houve bloqueio de rede/TLS no Core 1
@@ -1912,7 +1810,7 @@ private:
                             micLastVoiceMs = millis();
                             micHeardSpeechInTurn = true;
                             micCapturePaused = false;
-                            runLiveSession(false, "", false, true);
+                            runLiveSession(true);
                             continue;
                         } else if (score >= 0.45f) {
                             serialPrintf("EVT:LOG=[Wake] score ciborgue=%.2f (limite=%.2f, inf=%dms)\n",
@@ -1936,22 +1834,26 @@ public:
 
     void begin() {
 #if ENABLE_PHYSICAL_AUDIO
+        if (isVoiceReady()) return;
+        if (!audio.isRxReady() || !audio.isTxReady()) {
+            serialWriteLine("EVT:LOG=[Voice] I2S indisponivel.");
+            return;
+        }
         prerollSamples = (VOICE_SAMPLE_RATE * VOICE_PREROLL_MS) / 1000U;
         maxRecordSamples = (size_t)VOICE_SAMPLE_RATE * (size_t)VOICE_MAX_RECORD_SEC;
         prerollBuf = static_cast<int16_t*>(psAlloc(prerollSamples * sizeof(int16_t)));
         recordBuf = static_cast<int16_t*>(psAlloc(maxRecordSamples * sizeof(int16_t)));
         if (prerollBuf) memset(prerollBuf, 0, prerollSamples * sizeof(int16_t));
 
-        liveRing.init();
-        micRing.init();
-        wakeRing.init();
-        bool wakeReady = wakeEngine.begin();
+        const bool liveBufferReady = liveRing.init();
+        const bool captureBufferReady = micRing.init();
+        const bool wakeReady = wakeRing.init() && wakeEngine.begin();
         if (wakeReady) {
             serialPrintf("EVT:LOG=[Wake] Edge Impulse 'ciborgue' pronto (slice=%u, thresh=%u%%)\n",
                          (unsigned)WakeWordEngine::SLICE_SAMPLES,
                          (unsigned)nvs.getWakeThresholdPct());
         } else {
-            serialWriteLine("EVT:LOG=[Wake] Falha ao iniciar Edge Impulse; escuta manual disponivel.");
+            serialWriteLine("EVT:LOG=[Wake] Detector local indisponivel; escuta por microfone desativada.");
         }
         if (!liveTestMux) liveTestMux = xSemaphoreCreateMutex();
         if (!prerollMux) prerollMux = xSemaphoreCreateMutex();
@@ -1959,19 +1861,29 @@ public:
         pcmDecodeBuf = static_cast<uint8_t*>(psAlloc(pcmDecodeCap));
         liveTxBuf = static_cast<int16_t*>(psAlloc(1600U * sizeof(int16_t)));
         ttsQueue = xQueueCreate(4, sizeof(char*));
-        // Toda fala (inclusive speakOutLoud / CMD:SAY= / carinho / timers / mesh) agora roda 100% via Gemini Live no VoiceMicTask!
-        if (!livePlayTaskHandle) {
-            xTaskCreatePinnedToCore(livePlayTaskEntry, "LivePlayTask", 6144, this, 3, &livePlayTaskHandle, 0);
+        if (!liveBufferReady || !captureBufferReady || !prerollBuf || !prerollMux ||
+            !liveTestMux || !pcmDecodeBuf || !liveTxBuf || !ttsQueue) {
+            serialWriteLine("EVT:LOG=[Voice] Falha ao alocar recursos do pipeline Live.");
+            return;
         }
-        if (!micCaptureTaskHandle) {
-            xTaskCreatePinnedToCore(micCaptureTaskEntry, "MicCaptureTask", 4096, this, 3, &micCaptureTaskHandle, 0);
+        if (xTaskCreatePinnedToCore(livePlayTaskEntry, "LivePlayTask", 6144, this, 3,
+                                    &livePlayTaskHandle, 0) != pdPASS ||
+            xTaskCreatePinnedToCore(micCaptureTaskEntry, "MicCaptureTask", 4096, this, 3,
+                                    &micCaptureTaskHandle, 0) != pdPASS ||
+            xTaskCreatePinnedToCore(micTaskEntry, "VoiceMicTask", 16384, this, 1,
+                                    &micTaskHandle, 1) != pdPASS) {
+            for (TaskHandle_t* handle : {&livePlayTaskHandle, &micCaptureTaskHandle, &micTaskHandle}) {
+                if (*handle) vTaskDelete(*handle);
+                *handle = nullptr;
+            }
+            serialWriteLine("EVT:LOG=[Voice] Falha ao criar tarefas do pipeline Live.");
+            return;
         }
-        if (recordBuf && !micTaskHandle) {
-            xTaskCreatePinnedToCore(micTaskEntry, "VoiceMicTask", 16384, this, 1, &micTaskHandle, 1);
-        }
-        Serial.printf("EVT:LOG=[Voice] Pipeline I2S Live pronto (preroll=%uKB, rec=%uKB)\n",
-                      (unsigned)((prerollSamples * sizeof(int16_t)) / 1024U),
-                      (unsigned)((maxRecordSamples * sizeof(int16_t)) / 1024U));
+        voiceReady.store(true);
+        xTaskNotifyGive(livePlayTaskHandle);
+        xTaskNotifyGive(micCaptureTaskHandle);
+        xTaskNotifyGive(micTaskHandle);
+        serialWriteLine("EVT:LOG=[Voice] Pipeline I2S Live pronto.");
 #else
         Serial.println("EVT:LOG=[Voice] Pipeline de voz fisica desativado (ENABLE_PHYSICAL_AUDIO=0)");
 #endif
@@ -1979,7 +1891,7 @@ public:
 
     bool enqueueSpeak(const String& text) {
 #if ENABLE_PHYSICAL_AUDIO
-        if (liveSessionActive || livePlayActive || !ttsQueue || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) return false;
+        if (!isVoiceReady() || liveSessionActive || livePlayActive || !ttsQueue || nvs.isSfxMuted() || nvs.getSfxVolume() == 0) return false;
         String clean = text;
         clean.trim();
         if (clean.length() == 0) return false;
@@ -1998,7 +1910,7 @@ public:
 
     void triggerLiveTextTest(const String& text) {
 #if ENABLE_PHYSICAL_AUDIO
-        if (liveTestMux && xSemaphoreTake(liveTestMux, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (isVoiceReady() && liveTestMux && xSemaphoreTake(liveTestMux, pdMS_TO_TICKS(200)) == pdTRUE) {
             liveTestPrompt = text;
             liveTestRequested = true;
             xSemaphoreGive(liveTestMux);
@@ -2008,11 +1920,15 @@ public:
 #endif
     }
 
-    void triggerListenNow() {
+    bool isVoiceReady() const {
 #if ENABLE_PHYSICAL_AUDIO
-        manualListenRequested = true;
+        return voiceReady.load();
+#else
+        return false;
 #endif
     }
+
+    bool isWakeReady() const { return isVoiceReady() && wakeEngine.isReady(); }
 
     void runMicDiagnostic() {
 #if ENABLE_PHYSICAL_AUDIO

@@ -302,6 +302,8 @@ private:
         doc["mic_vad"]       = nvs.isMicVadEnabled();
         doc["wake_thresh"]   = nvs.getWakeThresholdPct();
         doc["mic_rms"]       = voice.getLastMicRms();
+        doc["voice_ready"] = voice.isVoiceReady();
+        doc["wake_ready"] = voice.isWakeReady();
         doc["mic_listening"] = voice.isListening();
         doc["tts_voice"]     = nvs.getTtsVoice();
         doc["tts_speaking"]  = voice.isSpeaking();
@@ -815,13 +817,6 @@ private:
             if (req["test_mic"] | false) {
                 voice.runMicDiagnostic();
             }
-            sendTelemetryPacket();
-            api.send(200, "application/json", buildStatusJson());
-        });
-
-        onApi("/api/listen", HTTP_POST, [this]() {
-            power.registerActivity();
-            voice.triggerListenNow();
             sendTelemetryPacket();
             api.send(200, "application/json", buildStatusJson());
         });

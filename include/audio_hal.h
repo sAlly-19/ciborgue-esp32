@@ -29,6 +29,9 @@ private:
     bool dcInitialized = false;
 
 public:
+    bool isRxReady() const { return rxReady; }
+    bool isTxReady() const { return txReady && txMux; }
+
     void begin() {
         if (!txMux) {
             txMux = xSemaphoreCreateMutex();
@@ -55,9 +58,9 @@ public:
             .data_in_num = PIN_I2S_MIC_SD
         };
         if (i2s_driver_install(I2S_NUM_0, &micConfig, 0, NULL) == ESP_OK) {
-            i2s_set_pin(I2S_NUM_0, &micPins);
-            i2s_zero_dma_buffer(I2S_NUM_0);
-            rxReady = true;
+            rxReady = i2s_set_pin(I2S_NUM_0, &micPins) == ESP_OK;
+            if (rxReady) i2s_zero_dma_buffer(I2S_NUM_0);
+            else i2s_driver_uninstall(I2S_NUM_0);
         }
 
         // 2. Configuração do Amplificador I2S (MAX98357A) em I2S_NUM_1
@@ -81,9 +84,9 @@ public:
             .data_in_num = I2S_PIN_NO_CHANGE
         };
         if (i2s_driver_install(I2S_NUM_1, &ampConfig, 0, NULL) == ESP_OK) {
-            i2s_set_pin(I2S_NUM_1, &ampPins);
-            i2s_zero_dma_buffer(I2S_NUM_1);
-            txReady = true;
+            txReady = i2s_set_pin(I2S_NUM_1, &ampPins) == ESP_OK &&
+                      i2s_zero_dma_buffer(I2S_NUM_1) == ESP_OK;
+            if (!txReady) i2s_driver_uninstall(I2S_NUM_1);
             currentTxRate = SFX_SAMPLE_RATE;
         }
 

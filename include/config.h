@@ -98,6 +98,8 @@
 #define VOICE_WAKE_DEFAULT_THRESH_PCT 75
 #define GEMINI_LIVE_MODEL            "gemini-3.8-live"
 #define LIVE_SESSION_IDLE_MS         8000UL
+#define LIVE_SESSION_MAX_MS          300000UL
+#define LIVE_PROCESSING_MAX_MS       30000UL
 #define LIVE_CHUNK_SAMPLES           640
 #define GEMINI_TTS_MODEL             "gemini-3.8-flash-lite-tts"
 #define GEMINI_TTS_DEFAULT_VOICE     "Puck"

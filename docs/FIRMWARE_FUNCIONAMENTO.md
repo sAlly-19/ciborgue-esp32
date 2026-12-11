@@ -55,7 +55,7 @@ flowchart TD
 |---|---|
 | Boot e serviços | `setup()` carrega a configuração, inicializa periféricos e módulos e sobe a rede. `loop()` despacha entradas, agenda, sensores, reconexão, HTTP e BLE. As tarefas de FreeRTOS executam captura, reprodução, efeitos, animação, IA, snapshots e diálogos de malha. |
 | Entradas físicas | O microfone INMP441 usa I2S RX a 16 kHz. O touch responde a carinho e ações prioritárias, como silenciar alarmes ou dispensar visualizações. O botão BOOT participa dos controles locais e do provisionamento. |
-| Voz e áudio | O modelo Edge Impulse detecta “Ciborgue” localmente. O firmware mantém pré-roll, usa RMS/VAD para atividade e transmite PCM ao Gemini Live quando abre a sessão. A saída usa I2S, com ganho, mudo, efeitos locais e movimento da boca a partir do áudio. Há escuta manual, fala de avisos e integração Serial com a bancada. |
+| Voz e áudio | O modelo Edge Impulse detecta “Ciborgue” localmente. O firmware mantém pré-roll, usa RMS/VAD para atividade e transmite PCM ao Gemini Live após o wake. A saída usa I2S, com ganho, mudo, efeitos locais e movimento da boca a partir do áudio. Avisos e testes de fala usam texto como entrada e deixam o microfone fora da sessão. |
 | Chat e ferramentas | Serial e HTTP encaminham texto à fila de IA. Comandos conhecidos podem seguir o caminho local, e o Gemini REST trata as demais solicitações conforme a configuração. Gemini Live e REST usam ferramentas do firmware para agir sobre agenda, memória, câmera, energia, LED e outras funções. O caminho offline de texto não fornece reconhecimento de fala offline. |
 | Tela e LED | A animação atualiza emoções, transições do rosto, piscadas, boca, acessórios, cards e relógio. O TFT tem controles de brilho, rotação e inversão. O LED RGB segue o estado do robô ou um ajuste manual. |
 | Agenda e tempo | Timer regressivo e Pomodoro rodam em memória. O Pomodoro alterna foco e pausa e pode ser cancelado. O gerenciador de alarmes mantém alarmes únicos ou recorrentes em NVS. Hora e calendário usam sincronização NTP, e os avisos podem atualizar tela, LED e áudio. |
@@ -68,6 +68,10 @@ flowchart TD
 | Serviços e diagnóstico | Ferramentas consultam clima, hora, temperatura do chip, RSSI, heap, PSRAM e uptime. A Serial publica telemetria, estado e eventos de integração. Ações destinadas ao PC são encaminhadas ao aplicativo que acompanha os eventos Serial. |
 
 ## Fluxo de voz atual
+
+O Gemini sinaliza o fim da fala. O detector local admite novas falas durante a continuidade e acompanha a inatividade. O loop Live verifica três prazos independentes: 30 segundos de processamento por turno, 8 segundos de continuidade após a resposta e 5 minutos de sessão após conectar.
+
+Em repouso, chamar “Ciborgue” é a única forma de iniciar escuta pelo microfone. Durante a resposta e a guarda de eco, o detector fica suspenso. Se o detector não estiver disponível, o firmware publica `wake_ready: false` na telemetria. O toque no BOOT não inicia escuta, `CMD:LISTEN` retorna `ERR:MANUAL_LISTEN_DISABLED` e `POST /api/listen` retorna `404`.
 
 ```mermaid
 stateDiagram-v2

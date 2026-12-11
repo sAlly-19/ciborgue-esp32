@@ -69,10 +69,6 @@ void speakOutLoud(const String& text) {
     voiceManager.enqueueSpeak(clean);
 }
 
-void triggerPhysicalVoiceListen() {
-    voiceManager.triggerListenNow();
-}
-
 // Buffer Serial assíncrono não-bloqueante (4 KB, limite de comando 2 KB)
 static char serialBuffer[SERIAL_RX_BUF_SIZE];
 static size_t serialPos = 0;
@@ -275,6 +271,8 @@ void sendTelemetryPacket() {
     doc["mic_vad"]       = nvsConfig.isMicVadEnabled();
     doc["wake_thresh"]   = nvsConfig.getWakeThresholdPct();
     doc["mic_rms"]       = voiceManager.getLastMicRms();
+    doc["voice_ready"] = voiceManager.isVoiceReady();
+    doc["wake_ready"] = voiceManager.isWakeReady();
     doc["mic_listening"] = voiceManager.isListening();
     doc["tts_voice"]     = nvsConfig.getTtsVoice();
     doc["tts_speaking"]  = voiceManager.isSpeaking();
@@ -736,8 +734,7 @@ void processSerialCommand(String cmd) {
 
     // 9E. Comandos Diretos de Áudio Físico, Microfone INMP441, VAD e TTS
     if (cmd == "CMD:LISTEN") {
-        voiceManager.triggerListenNow();
-        sendTelemetryPacket();
+        serialWriteLine("ERR:MANUAL_LISTEN_DISABLED");
         return;
     }
     if (cmd == "CMD:AUDIO_TEST") {

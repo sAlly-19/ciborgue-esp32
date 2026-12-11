@@ -3,6 +3,10 @@
 
 #include <Arduino.h>
 #include <algorithm>
+#include <atomic>
+#include <new>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <ArduinoJson.h>
@@ -62,6 +66,52 @@ private:
 
     WiFiUDP udp;
     bool udpStarted = false;
+    enum class WorkKind { Action, Reply };
+    struct Work {
+        WorkKind kind;
+        String json;
+        String target;
+    };
+    TaskHandle_t loopOwner = nullptr;
+    QueueHandle_t workQueue = nullptr;
+    SemaphoreHandle_t snapshotMutex = nullptr;
+    String publishedPeers = "[]";
+    int publishedPeerCount = 0;
+
+    bool queueWork(WorkKind kind, JsonVariantConst packet, const String& target = "") {
+        if (!workQueue || !nvs.isWifiConnected()) return false;
+        auto* work = new (std::nothrow) Work{kind, "", target};
+        if (!work) return false;
+        const size_t bytes = measureJson(packet);
+        if (bytes == 0 || bytes > MaxDatagramBytes || !work->json.reserve(bytes) ||
+            serializeJson(packet, work->json) != bytes ||
+            xQueueSend(workQueue, &work, 0) != pdPASS) {
+            delete work;
+            return false;
+        }
+        return true;
+    }
+
+    void drainWork() {
+        if (!workQueue) return;
+        Work* work = nullptr;
+        for (int index = 0; index < 4 && xQueueReceive(workQueue, &work, 0) == pdPASS; ++index) {
+            if (nvs.isWifiConnected()) {
+                JsonDocument packet;
+                if (!deserializeJson(packet, work->json) && packet.is<JsonObject>()) {
+                    if (work->kind == WorkKind::Reply) {
+                        sendUdpPacket(packet, work->target);
+                    } else {
+                        bool applied = false;
+                        handleApiActionOnLoop(packet.as<JsonObjectConst>(), applied);
+                        if (!applied) serialWriteLine("EVT:LOG=[Mesh] Acao enfileirada rejeitada.");
+                    }
+                }
+            }
+            delete work;
+        }
+    }
+
     std::vector<MeshPeer> peers;
     String seenMsgIds[32];
     uint8_t seenCursor = 0;
@@ -238,7 +288,7 @@ private:
                 p.emotion = emo;
                 p.rssi = rssi;
                 p.lastSeenMs = now;
-                if (changed) emitPeersPacket();
+                if (changed) publishPeers();
                 return;
             }
         }
@@ -263,7 +313,7 @@ private:
         peer.rssi = rssi;
         peer.lastSeenMs = now;
         peers.push_back(peer);
-        emitPeersPacket();
+        publishPeers();
     }
 
     static const char* rpsChoiceName(uint32_t idx) {
@@ -467,6 +517,12 @@ public:
           currentState(st), currentEmotion(emo) {}
 
     void begin() {
+        loopOwner = xTaskGetCurrentTaskHandle();
+        workQueue = xQueueCreate(6, sizeof(Work*));
+        snapshotMutex = xSemaphoreCreateMutex();
+        if (!workQueue || !snapshotMutex) {
+            serialWriteLine("EVT:LOG=[Mesh] Fila ou snapshot indisponivel.");
+        }
         ensureUdpStarted();
         if (nvs.isWifiConnected()) {
             broadcastHello();
@@ -498,10 +554,21 @@ public:
     }
 
     int getPeerCount() const {
-        return (int)peers.size();
+        if (!snapshotMutex || xSemaphoreTake(snapshotMutex, portMAX_DELAY) != pdTRUE) return 0;
+        const int count = publishedPeerCount;
+        xSemaphoreGive(snapshotMutex);
+        return count;
     }
 
     String getPeersJson() const {
+        if (!snapshotMutex || xSemaphoreTake(snapshotMutex, portMAX_DELAY) != pdTRUE) return "[]";
+        const String snapshot = publishedPeers;
+        xSemaphoreGive(snapshotMutex);
+        return snapshot;
+    }
+
+private:
+    void publishPeers() {
         JsonDocument doc;
         JsonArray arr = doc.to<JsonArray>();
         for (const auto& p : peers) {
@@ -517,14 +584,28 @@ public:
         }
         String out;
         serializeJson(doc, out);
-        return out;
+        if (!snapshotMutex || xSemaphoreTake(snapshotMutex, portMAX_DELAY) != pdTRUE) return;
+        publishedPeers = out;
+        publishedPeerCount = peers.size();
+        xSemaphoreGive(snapshotMutex);
+        emitPeersPacket();
     }
 
+public:
     void emitPeersPacket() const {
         Serial.printf("EVT:MESH=%s\n", getPeersJson().c_str());
     }
 
     String handleApiAction(JsonObjectConst req, bool& okOut) {
+        if (loopOwner && xTaskGetCurrentTaskHandle() == loopOwner) {
+            return handleApiActionOnLoop(req, okOut);
+        }
+        okOut = queueWork(WorkKind::Action, req);
+        return okOut ? "Acao enfileirada na malha." : "Fila da malha indisponivel ou ocupada.";
+    }
+
+private:
+    String handleApiActionOnLoop(JsonObjectConst req, bool& okOut) {
         okOut = true;
         String action = req["action"] | "";
         action.toLowerCase();
@@ -668,7 +749,9 @@ public:
         return "Acao Multi-Ciborgue desconhecida.";
     }
 
+public:
     void update() {
+        drainWork();
         if (!nvs.isWifiConnected()) {
             udpStarted = false;
             return;
@@ -721,7 +804,7 @@ public:
                     ++it;
                 }
             }
-            if (removed) emitPeersPacket();
+            if (removed) publishPeers();
         }
 
         if (pendingDialog.active && !dialogTaskRunning) {
@@ -752,7 +835,7 @@ public:
     }
 
 private:
-    volatile bool dialogTaskRunning = false;
+    std::atomic<bool> dialogTaskRunning{false};
 
     void runAsyncDialogTurn(const PendingMeshDialog& d) {
         notifyUserActivity();
@@ -781,7 +864,9 @@ private:
                 nextPkt["topic"] = d.topic;
                 nextPkt["message"] = reply;
                 String nextTarget = (d.fromId.length() > 0 && d.fromId != nvs.getDeviceId()) ? d.fromId : String("*");
-                sendUdpPacket(nextPkt, nextTarget);
+                if (!queueWork(WorkKind::Reply, nextPkt.as<JsonVariantConst>(), nextTarget)) {
+                    serialWriteLine("EVT:LOG=[Mesh] Resposta de dialogo nao enfileirada.");
+                }
             }
         }
     }
